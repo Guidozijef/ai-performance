@@ -5,14 +5,15 @@
  * 遵循 Google TS/Vue 编码标准，包含详细中文注释。
  */
 
-import { ref, computed } from 'vue';
-import { 
-  geminiConfig, 
-  cellMappings, 
-  excelTemplate, 
-  employees, 
-  addEmployee, 
-  removeEmployee, 
+import { computed, onUnmounted, shallowRef } from 'vue';
+import {
+  geminiConfig,
+  hasValidAICredentials,
+  cellMappings,
+  excelTemplate,
+  employees,
+  addEmployee,
+  removeEmployee,
   clearEmployees,
   resetGenerationStatus,
   performanceMonth
@@ -20,13 +21,13 @@ import {
 import type { EmployeeRow } from '../store';
 import { generateEmployeePerformance } from '../utils/geminiHelper';
 import { writeDataToTemplate, downloadExcelFile } from '../utils/excelHelper';
-import { 
-  Users, 
-  UserPlus, 
-  Trash2, 
-  Sparkles, 
-  Download, 
-  AlertTriangle, 
+import {
+  Users,
+  UserPlus,
+  Trash2,
+  Sparkles,
+  Download,
+  AlertTriangle,
   CheckCircle,
   Clock,
   ClipboardPaste,
@@ -34,16 +35,22 @@ import {
   RefreshCw
 } from 'lucide-vue-next';
 
-// 复制粘贴快捷导入输入框的值
-const importText = ref('');
+// 复制粘贴快捷导入输入框的值（原始类型使用 shallowRef）
+const importText = shallowRef('');
 // 是否显示导入抽屉/对话框
-const showImportModal = ref(false);
+const showImportModal = shallowRef(false);
 // 是否正在进行批量生成
-const isGeneratingBatch = ref(false);
+const isGeneratingBatch = shallowRef(false);
+// 在途批量/单行请求中止控制器（确保停止生成时真正中断 HTTP 连接）
+let activeAbortController: AbortController | null = null;
 
 // 提取当前所有的已知输入映射和 AI 生成映射
 const inputMappings = computed(() => cellMappings.value.filter(m => m.type === 'input'));
 const aiMappings = computed(() => cellMappings.value.filter(m => m.type === 'ai'));
+
+// 派生统计值（遵循 Vue 最佳实践，避免模板内重复 filter）
+const successCount = computed(() => employees.value.filter(e => e.status === 'success').length);
+const errorCount = computed(() => employees.value.filter(e => e.status === 'error').length);
 
 // 表头定义
 const tableHeaders = computed(() => {
@@ -53,19 +60,48 @@ const tableHeaders = computed(() => {
   ];
 });
 
-// 表单验证状态
+// 表单验证状态（支持 custom 免 Key 端点）
 const validationError = computed(() => {
   if (!excelTemplate.buffer) {
     return '请先在上方上传您的 Excel 绩效模板。';
   }
-  if (!geminiConfig.apiKey) {
-    return '请先在上方设置中填写 API Key。';
+  if (!hasValidAICredentials(geminiConfig)) {
+    return geminiConfig.provider === 'custom'
+      ? '自定义模型请先在上方设置中填写有效的接口基础地址 (Base URL)。'
+      : '请先在上方设置中填写 API Key。';
   }
   if (employees.value.length === 0) {
     return '请添加至少一名员工的数据。';
   }
   return '';
 });
+
+/**
+ * 重新渲染指定员工行的内存 Excel 导出缓存（用于 AI 生成后或人工微调单元格后即时同步）
+ */
+async function refreshRowExcelBuffer(row: EmployeeRow): Promise<boolean> {
+  if (!excelTemplate.buffer) return false;
+  try {
+    const nameField = inputMappings.value.find(m => m.label.includes('名') || m.fieldName === 'name');
+    const nameVal = nameField ? String(row.inputs[nameField.cellRef] || '未命名') : '员工';
+    row.fileName = `绩效表_${nameVal}_${performanceMonth.value}.xlsx`;
+
+    const mergedData: Record<string, string | number> = {};
+    Object.entries(row.inputs).forEach(([k, v]) => {
+      mergedData[k] = v;
+    });
+    Object.entries(row.aiOutputs).forEach(([k, v]) => {
+      mergedData[k] = v;
+    });
+
+    row.outputBuffer = await writeDataToTemplate(excelTemplate.buffer, mergedData);
+    return true;
+  } catch (err: any) {
+    row.errorMessage = `回写 Excel 格式失败: ${err?.message || '未知错误'}`;
+    row.status = 'error';
+    return false;
+  }
+}
 
 /**
  * 从剪贴板/文本域 TSV 格式数据解析并导入到表格中
@@ -110,12 +146,15 @@ function handlePasteImport() {
 }
 
 /**
- * 触发单行员工绩效的 AI 生成
+ * 触发单行员工绩效的 AI 生成（支持真正可中断的 AbortController）
  */
 async function generateSingle(row: EmployeeRow) {
-  if (!geminiConfig.apiKey) return;
+  if (!hasValidAICredentials(geminiConfig)) return;
   row.status = 'generating';
   row.errorMessage = undefined;
+
+  const controller = new AbortController();
+  activeAbortController = controller;
 
   // 1. 构建 AI 输入上下文
   const inputContext: Record<string, string | number> = {};
@@ -123,7 +162,7 @@ async function generateSingle(row: EmployeeRow) {
     inputContext[m.label] = row.inputs[m.cellRef] || '';
   });
 
-  // 2. 调用大模型 API 生成内容（增加 60 秒超时控制）
+  // 2. 调用大模型 API 生成内容（流式 + 自动重试 + 中止信号）
   const result = await generateEmployeePerformance(
     {
       provider: geminiConfig.provider,
@@ -135,32 +174,23 @@ async function generateSingle(row: EmployeeRow) {
     },
     inputContext,
     aiMappings.value,
-    { timeoutMs: 60000 }
+    { timeoutMs: 90000, abortSignal: controller.signal }
   );
+
+  if (activeAbortController === controller) {
+    activeAbortController = null;
+  }
 
   // 3. 处理生成结果
   if (result.success) {
     row.aiOutputs = result.cellData;
-    row.status = 'success';
-
-    // 4. 在内存中预渲染该用户的 Excel 文件
-    try {
-      const nameField = inputMappings.value.find(m => m.label.includes('名') || m.fieldName === 'name');
-      const nameVal = nameField ? String(row.inputs[nameField.cellRef] || '未命名') : '员工';
-      row.fileName = `绩效表_${nameVal}_${performanceMonth.value}.xlsx`;
-
-      // 组装回写数据 (合并 input 和 aiOutputs)
-      const mergedData: Record<string, string | number> = {};
-      Object.entries(row.inputs).forEach(([k, v]) => mergedData[k] = v);
-      Object.entries(row.aiOutputs).forEach(([k, v]) => mergedData[k] = v);
-
-      if (excelTemplate.buffer) {
-        row.outputBuffer = await writeDataToTemplate(excelTemplate.buffer, mergedData);
-      }
-    } catch (err: any) {
-      row.errorMessage = `回写 Excel 格式失败: ${err.message}`;
-      row.status = 'error';
+    const wrote = await refreshRowExcelBuffer(row);
+    if (wrote || !excelTemplate.buffer) {
+      row.status = 'success';
     }
+  } else if (controller.signal.aborted) {
+    row.status = 'idle';
+    row.errorMessage = '已手动停止本次生成';
   } else {
     row.errorMessage = result.message;
     row.status = 'error';
@@ -174,13 +204,13 @@ async function generateAll() {
   if (validationError.value) return;
 
   isGeneratingBatch.value = true;
-  
+
   // 仅筛选需要生成的行
   const pendingRows = employees.value.filter(emp => emp.status !== 'success');
-  
+
   // 串行生成，避免触发 API 并发限流 (Rate Limit)
   for (const row of pendingRows) {
-    if (!isGeneratingBatch.value) break; // 如果点击了停止/中断
+    if (!isGeneratingBatch.value) break;
     await generateSingle(row);
   }
 
@@ -188,11 +218,19 @@ async function generateAll() {
 }
 
 /**
- * 停止当前的批量生成
+ * 停止当前的批量生成并立刻中止在途 HTTP 请求
  */
 function stopGeneration() {
   isGeneratingBatch.value = false;
+  if (activeAbortController) {
+    activeAbortController.abort(new Error('用户已手动停止批量生成。'));
+    activeAbortController = null;
+  }
 }
+
+onUnmounted(() => {
+  stopGeneration();
+});
 
 /**
  * 触发单个员工 Excel 文件下载
@@ -293,13 +331,14 @@ function downloadAll() {
                 />
               </td>
 
-              <!-- AI 生成字段列（只读，且带有星光动态效果） -->
+              <!-- AI 生成字段列（支持生成后人工微调并实时刷新导出 Excel） -->
               <td v-for="m in aiMappings" :key="m.cellRef" class="ai-td">
                 <textarea
                   v-model="emp.aiOutputs[m.cellRef]"
                   class="cell-textarea"
-                  placeholder="AI 自动生成处"
-                  readonly
+                  placeholder="AI 自动生成处（生成后可微调）"
+                  :disabled="emp.status === 'generating' || isGeneratingBatch"
+                  @change="emp.status === 'success' && refreshRowExcelBuffer(emp)"
                 ></textarea>
               </td>
 
@@ -309,12 +348,13 @@ function downloadAll() {
                   <button
                     type="button"
                     class="action-btn retry-btn"
-                    v-if="emp.status === 'error'"
+                    v-if="emp.status !== 'generating'"
                     @click="generateSingle(emp)"
-                    title="推导失败，点击重新推导此员工"
-                    :disabled="isGeneratingBatch"
+                    :title="emp.status === 'error' ? '推导失败，点击重新推导此员工' : emp.status === 'success' ? '重新生成此员工 AI 考核内容' : '单独生成此员工 AI 考核内容'"
+                    :disabled="isGeneratingBatch || !hasValidAICredentials(geminiConfig)"
                   >
-                    <RefreshCw :size="16" />
+                    <RefreshCw v-if="emp.status === 'error' || emp.status === 'success'" :size="16" />
+                    <Sparkles v-else :size="16" />
                   </button>
                   <button
                     type="button"
@@ -355,39 +395,39 @@ function downloadAll() {
       <!-- 底部全局操作条 -->
       <div class="footer-actions-bar" v-if="employees.length > 0">
         <div class="left-stats">
-          共 <strong>{{ employees.length }}</strong> 名员工 | 
-          已生成 <strong class="success-text">{{ employees.filter(e => e.status === 'success').length }}</strong> 个
+          共 <strong>{{ employees.length }}</strong> 名员工 |
+          已生成 <strong class="success-text">{{ successCount }}</strong> 个
         </div>
         <div class="right-buttons">
-          <button 
-            type="button" 
-            class="btn btn-outline" 
-            @click="clearEmployees" 
+          <button
+            type="button"
+            class="btn btn-outline"
+            @click="clearEmployees"
             :disabled="isGeneratingBatch"
           >
             清空列表
           </button>
-          <button 
-            type="button" 
-            class="btn btn-outline" 
-            @click="resetGenerationStatus" 
+          <button
+            type="button"
+            class="btn btn-outline"
+            @click="resetGenerationStatus"
             :disabled="isGeneratingBatch"
           >
             <RefreshCw :size="16" />
             <span>重置状态</span>
           </button>
-          <button 
-            type="button" 
-            class="btn btn-outline text-warning" 
-            v-if="employees.some(e => e.status === 'error')"
-            @click="generateAll" 
+          <button
+            type="button"
+            class="btn btn-outline text-warning"
+            v-if="errorCount > 0"
+            @click="generateAll"
             :disabled="isGeneratingBatch"
           >
             <RefreshCw :size="16" />
-            <span>重新推导失败项 ({{ employees.filter(e => e.status === 'error').length }})</span>
+            <span>重新推导失败项 ({{ errorCount }})</span>
           </button>
           <button
-            v-if="employees.filter(e => e.status === 'success').length > 0"
+            v-if="successCount > 0"
             type="button"
             class="btn btn-outline success-outline-btn"
             @click="downloadAll"

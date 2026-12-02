@@ -5,9 +5,42 @@
  * 遵循 Google TypeScript 编码标准。
  */
 
-import { reactive, ref, watch } from "vue";
+import { reactive, ref, shallowRef, watch } from "vue";
 import type { CellMapping, PerformanceTask, QualityStandardItem } from "../utils/excelHelper";
 import { DEFAULT_FORMAL_COMPANY, DEFAULT_FORMAL_DEPARTMENT, DEFAULT_FORMAL_EVALUATOR, DEFAULT_FORMAL_EVALUATOR_DEPARTMENT, DEFAULT_FORMAL_EVALUATOR_POSITION } from "../utils/excelHelper";
+
+/**
+ * 安全从 localStorage 读取并解析 JSON，防范脏数据导致应用启动白屏崩溃。
+ *
+ * @param key 缓存键名
+ * @param fallback 解析失败或无数据时返回的默认值
+ * @returns 解析后的数据或默认值
+ */
+function safeStorageGetJson<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return fallback;
+    return JSON.parse(raw) as T;
+  } catch (err) {
+    console.warn(`读取本地缓存 [${key}] 失败，已自动降级为默认配置:`, err);
+    return fallback;
+  }
+}
+
+/**
+ * 安全将数据写入 localStorage，防范容量超限（QuotaExceededError）或隐私模式异常。
+ *
+ * @param key 缓存键名
+ * @param value 待存储的值（字符串将直接写入，其余类型自动序列化为 JSON）
+ */
+function safeStorageSet(key: string, value: unknown): void {
+  try {
+    const serialized = typeof value === "string" ? value : JSON.stringify(value);
+    localStorage.setItem(key, serialized);
+  } catch (err) {
+    console.warn(`写入本地缓存 [${key}] 失败（可能超出浏览器存储上限）:`, err);
+  }
+}
 
 /**
  * 员工绩效行数据结构
@@ -50,23 +83,27 @@ const initMonth = (): string => {
 };
 
 // 全局响应式考核月份变量，自 localStorage 初始化，若无则默认为当前月
-const savedMonth = localStorage.getItem(STORAGE_KEYS.PERFORMANCE_MONTH);
-export const performanceMonth = ref(savedMonth || initMonth());
+let savedMonth: string | null = null;
+try {
+  savedMonth = localStorage.getItem(STORAGE_KEYS.PERFORMANCE_MONTH);
+} catch {
+  savedMonth = null;
+}
+export const performanceMonth = shallowRef(savedMonth || initMonth());
 
 // 监听月份变化并将其同步保存至本地缓存中
 watch(performanceMonth, (newVal) => {
-  localStorage.setItem(STORAGE_KEYS.PERFORMANCE_MONTH, newVal);
+  safeStorageSet(STORAGE_KEYS.PERFORMANCE_MONTH, newVal);
 });
 
-// 可用的 API 模型列表，从本地 localStorage 初始化
-const savedModels = localStorage.getItem(STORAGE_KEYS.AVAILABLE_MODELS);
-export const availableModels = ref<string[]>(savedModels ? JSON.parse(savedModels) : []);
+// 可用的 API 模型列表，从本地 localStorage 初始化（安全容错解析）
+export const availableModels = ref<string[]>(safeStorageGetJson<string[]>(STORAGE_KEYS.AVAILABLE_MODELS, []));
 
 // 监听模型列表变化并保存至本地缓存
 watch(
   availableModels,
   (newModels) => {
-    localStorage.setItem(STORAGE_KEYS.AVAILABLE_MODELS, JSON.stringify(newModels));
+    safeStorageSet(STORAGE_KEYS.AVAILABLE_MODELS, newModels);
   },
   { deep: true },
 );
@@ -185,16 +222,8 @@ export interface AIConfig {
   providerUrls: Record<string, string>;
 }
 
-// 1. API 配置状态（从 localStorage 初始化或使用默认值）
-const savedConfigRaw = localStorage.getItem(STORAGE_KEYS.GEMINI_CONFIG);
-let parsedConfig: Partial<AIConfig> = {};
-if (savedConfigRaw) {
-  try {
-    parsedConfig = JSON.parse(savedConfigRaw);
-  } catch (e) {
-    console.error("解析已保存的 API 配置失败:", e);
-  }
-}
+// 1. API 配置状态（从 localStorage 安全初始化或使用默认值）
+const parsedConfig = safeStorageGetJson<Partial<AIConfig>>(STORAGE_KEYS.GEMINI_CONFIG, {});
 
 const initialProvider: LLMProvider = (parsedConfig.provider as LLMProvider) || "gemini";
 const defaultPreset = LLM_PROVIDERS[initialProvider] || LLM_PROVIDERS.gemini;
@@ -213,35 +242,46 @@ export const geminiConfig = reactive<AIConfig>({
 // 向后兼容别名
 export const aiConfig = geminiConfig;
 
+/**
+ * 判断当前大模型配置是否满足调用前置条件。
+ * 说明：对于官方商业服务商要求必填 API Key；对于 custom 自定义端点（如本地 Ollama/vLLM）允许无 Key，仅需配置有效的 Base URL。
+ *
+ * @param config 当前 AI 配置对象（默认读取全局 geminiConfig）
+ * @returns 是否允许发起大模型请求
+ */
+export function hasValidAICredentials(config: Pick<AIConfig, "provider" | "apiKey" | "baseUrl" | "proxyUrl"> = geminiConfig): boolean {
+  if (config.apiKey && config.apiKey.trim().length > 0) {
+    return true;
+  }
+  const effectiveUrl = (config.baseUrl || config.proxyUrl || "").trim();
+  return config.provider === "custom" && effectiveUrl.length > 0;
+}
+
 // 监听 API 配置变化并持久化
 watch(
   () => ({ ...geminiConfig }),
   (newConfig) => {
-    localStorage.setItem(STORAGE_KEYS.GEMINI_CONFIG, JSON.stringify(newConfig));
+    safeStorageSet(STORAGE_KEYS.GEMINI_CONFIG, newConfig);
   },
   { deep: true },
 );
 
-// 2. 单元格映射关系状态（从 localStorage 初始化或使用默认值）
-const savedMappings = localStorage.getItem(STORAGE_KEYS.CELL_MAPPINGS);
-export const cellMappings = ref<CellMapping[]>(
-  savedMappings
-    ? JSON.parse(savedMappings)
-    : [
-        { cellRef: "B3", fieldName: "name", label: "员工姓名", type: "input" },
-        { cellRef: "B4", fieldName: "department", label: "所属部门", type: "input" },
-        { cellRef: "A6", fieldName: "work_summary", label: "本月工作总结", type: "input" },
-        { cellRef: "C8", fieldName: "quality_score", label: "工作质量评分 (1-100)", type: "ai", aiInstruction: "根据工作总结，给出1-100的工作质量数字评分，必须只输出纯数字" },
-        { cellRef: "D8", fieldName: "efficiency_score", label: "工作效率评分 (1-100)", type: "ai", aiInstruction: "根据工作总结，给出1-100的工作效率数字评分，必须只输出纯数字" },
-        { cellRef: "A10", fieldName: "hr_review", label: "HR详细考核评语", type: "ai", aiInstruction: "针对该员工的工作总结，生成一段150字以内的、专业的、客观中立的HR绩效考核评语" },
-      ],
-);
+// 2. 单元格映射关系状态（从 localStorage 安全初始化或使用默认值）
+const defaultCellMappings: CellMapping[] = [
+  { cellRef: "B3", fieldName: "name", label: "员工姓名", type: "input" },
+  { cellRef: "B4", fieldName: "department", label: "所属部门", type: "input" },
+  { cellRef: "A6", fieldName: "work_summary", label: "本月工作总结", type: "input" },
+  { cellRef: "C8", fieldName: "quality_score", label: "工作质量评分 (1-100)", type: "ai", aiInstruction: "根据工作总结，给出1-100的工作质量数字评分，必须只输出纯数字" },
+  { cellRef: "D8", fieldName: "efficiency_score", label: "工作效率评分 (1-100)", type: "ai", aiInstruction: "根据工作总结，给出1-100的工作效率数字评分，必须只输出纯数字" },
+  { cellRef: "A10", fieldName: "hr_review", label: "HR详细考核评语", type: "ai", aiInstruction: "针对该员工的工作总结，生成一段150字以内的、专业的、客观中立的HR绩效考核评语" },
+];
+export const cellMappings = ref<CellMapping[]>(safeStorageGetJson<CellMapping[]>(STORAGE_KEYS.CELL_MAPPINGS, defaultCellMappings));
 
 // 监听映射变化并持久化
 watch(
   cellMappings,
   (newMappings) => {
-    localStorage.setItem(STORAGE_KEYS.CELL_MAPPINGS, JSON.stringify(newMappings));
+    safeStorageSet(STORAGE_KEYS.CELL_MAPPINGS, newMappings);
   },
   { deep: true },
 );
@@ -271,11 +311,11 @@ export const defaultQualityStandards = ref<QualityStandardItem[]>([]);
 /** 用户自定义上传的质量标准库条目 */
 export const customQualityStandards = ref<QualityStandardItem[]>([]);
 /** 用户自定义质量标准库文件名 */
-export const customStandardsFileName = ref<string>("");
+export const customStandardsFileName = shallowRef<string>("");
 /** 当前生效的质量标准库条目列表（默认库与自定义库合并后的完整集合） */
 export const qualityStandards = ref<QualityStandardItem[]>([]);
 /** 标准库是否已完成初次载入 */
-export const qualityStandardsLoaded = ref<boolean>(false);
+export const qualityStandardsLoaded = shallowRef<boolean>(false);
 
 /**
  * 设置系统默认标准库，并同步更新当前生效标准库
@@ -455,10 +495,14 @@ export interface FormalEmployeeRow {
   evaluatorPosition?: string;
   /** 上个月绩效回顾 */
   lastMonthPerformance: string;
+  /** 上月 Excel 导入回填摘要（用于展示已自动回填的头部字段信息） */
+  lastImportSummary?: string;
   /** 本月工作内容计划 */
   thisMonthWorkContent: string;
   /** AI 生成的计划任务列表 */
   tasks: PerformanceTask[];
+  /** 生成历史版本快照栈（仅保存在内存中，用于一键撤销恢复上一版任务） */
+  taskHistory?: PerformanceTask[][];
   /** 当前行生成状态：idle-闲置，generating-生成中，success-成功，error-失败 */
   status: "idle" | "generating" | "success" | "error";
   /** 发生错误时的异常描述 */
@@ -474,19 +518,21 @@ const STORAGE_KEYS_FORMAL = {
   FORMAL_EMPLOYEES: "ai_performance_formal_employees",
 };
 
-const savedFormal = localStorage.getItem(STORAGE_KEYS_FORMAL.FORMAL_EMPLOYEES);
-export const formalEmployees = ref<FormalEmployeeRow[]>(savedFormal ? JSON.parse(savedFormal) : []);
+export const formalEmployees = ref<FormalEmployeeRow[]>(safeStorageGetJson<FormalEmployeeRow[]>(STORAGE_KEYS_FORMAL.FORMAL_EMPLOYEES, []));
 
 // 自动持久化正式员工数据
 watch(
   formalEmployees,
   (newFormal) => {
-    // 过滤掉二进制 buffer 缓存，避免超出 localStorage 空间限制
+    // 过滤掉二进制 buffer 缓存与历史版本快照，避免超出 localStorage 空间限制
     const stripped = newFormal.map((emp) => ({
       ...emp,
-      outputBuffer: null, // 不持久化 buffer
+      outputBuffer: null,
+      taskHistory: undefined,
+      // 刷新页面后若上次处于 generating 挂起态，恢复为 idle 或 success
+      status: emp.status === "generating" ? (emp.tasks.length > 0 ? "success" : "idle") : emp.status,
     }));
-    localStorage.setItem(STORAGE_KEYS_FORMAL.FORMAL_EMPLOYEES, JSON.stringify(stripped));
+    safeStorageSet(STORAGE_KEYS_FORMAL.FORMAL_EMPLOYEES, stripped);
   },
   { deep: true },
 );

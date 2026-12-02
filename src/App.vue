@@ -6,7 +6,7 @@
  * 遵循 Google TS/Vue 编码标准，包含详细中文注释。
  */
 
-import { ref } from 'vue';
+import { shallowRef } from 'vue';
 import SettingsPanel from './components/SettingsPanel.vue';
 import TemplateConfig from './components/TemplateConfig.vue';
 import BatchGenerator from './components/BatchGenerator.vue';
@@ -14,7 +14,7 @@ import FormalGenerator from './components/FormalGenerator.vue';
 import { Sparkles, FileSpreadsheet, Sliders } from 'lucide-vue-next';
 
 // 记录当前活跃的模式页签：formal - 正式员工特定套表智能填报；generic - 通用模板单元格坐标映射
-const activeTab = ref<'formal' | 'generic'>('formal');
+const activeTab = shallowRef<'formal' | 'generic'>('formal');
 </script>
 
 <template>
@@ -130,16 +130,18 @@ body {
   z-index: 50;
 }
 
-/* 顶部导航条容器，设为最大宽度 1780px 以匹配宽屏自适应大面板 */
+/* 顶部导航条容器：全屏流式铺满视口宽度，避免左右留白挤压下方绩效网格 */
 .header-container {
-  max-width: 1780px;
+  width: 100%;
+  max-width: none;
   margin: 0 auto;
-  padding: 14px 24px;
+  padding: 12px 18px;
+  box-sizing: border-box;
   display: flex;
   justify-content: space-between;
   align-items: center;
   flex-wrap: wrap;
-  gap: 16px;
+  gap: 14px;
 }
 
 .logo-area {
@@ -219,16 +221,16 @@ body {
   box-shadow: 0 4px 12px rgba(168, 85, 247, 0.25);
 }
 
-/* 主体容器，调整至 1780px 宽屏以适配 100% 满宽表格和更宽的输入交互区域 */
+/* 主体容器：解除固定宽度上限，100% 全屏流式展示以最大化本月绩效计划书网格可视面积 */
 .app-main {
-  max-width: 1780px;
+  max-width: none;
   width: 100%;
   margin: 0 auto;
-  padding: 32px 24px;
+  padding: 20px 14px 28px;
   box-sizing: border-box;
   display: flex;
   flex-direction: column;
-  gap: 36px;
+  gap: 24px;
   flex-grow: 1;
 }
 

@@ -5,25 +5,24 @@
  * 遵循 Google TS/Vue 编码标准，包含详细中文注释。
  */
 
-import { ref, computed, watch } from "vue";
+import { computed, shallowRef, watch } from "vue";
 import { geminiConfig, performanceMonth, availableModels, LLM_PROVIDERS, type LLMProvider } from "../store";
 import { fetchAvailableModels } from "../utils/geminiHelper";
 import { Settings, ShieldAlert, Eye, EyeOff, Save, Check, ChevronDown, ChevronUp, RefreshCw, XCircle, ExternalLink, Globe, Cpu, RotateCcw } from "lucide-vue-next";
 
-// 控制配置面板的展开与收起状态
-// 默认展开以直观呈现 Google Gemini 及多模型配置信息，满足“默认展示 Gemini”要求
-const isCollapsed = ref(true);
+// 控制配置面板的展开与收起状态（原始类型使用 shallowRef）
+const isCollapsed = shallowRef(true);
 
 // 控制 API Key 显隐明文状态
-const showKey = ref(false);
+const showKey = shallowRef(false);
 
 // 控制保存成功反馈动画提示
-const savedFeedback = ref(false);
+const savedFeedback = shallowRef(false);
 
 // 模型请求加载状态
-const isLoadingModels = ref(false);
-const loadModelsError = ref<string | null>(null);
-const loadModelsSuccess = ref(false);
+const isLoadingModels = shallowRef(false);
+const loadModelsError = shallowRef<string | null>(null);
+const loadModelsSuccess = shallowRef(false);
 
 // 当前选中的预置服务商详情
 const currentPreset = computed(() => {
@@ -55,7 +54,7 @@ const initialSelect = () => {
   }
   return currentModel || "custom";
 };
-const modelSelect = ref(initialSelect());
+const modelSelect = shallowRef(initialSelect());
 
 // 监听当前模型变化，同步更新下拉框
 watch(
@@ -242,7 +241,7 @@ async function fetchModels() {
                 {{ currentPreset.name }} API Key
                 <span class="required" v-if="geminiConfig.provider !== 'custom'">*</span>
               </label>
-              <a v-if="currentPreset.keyUrl" :href="currentPreset.keyUrl" target="_blank" class="link-btn external-link" title="前往服务商官方控制台获取 API Key">
+              <a v-if="currentPreset.keyUrl" :href="currentPreset.keyUrl" target="_blank" rel="noopener noreferrer" class="link-btn external-link" title="前往服务商官方控制台获取 API Key">
                 <span>获取 Key</span>
                 <ExternalLink :size="12" />
               </a>
@@ -256,7 +255,7 @@ async function fetchModels() {
             </div>
             <span class="help-text">
               {{ currentPreset.keyHelpText }}
-              <a v-if="currentPreset.keyUrl" :href="currentPreset.keyUrl" target="_blank" class="link-btn">官方控制台 ↗</a>
+              <a v-if="currentPreset.keyUrl" :href="currentPreset.keyUrl" target="_blank" rel="noopener noreferrer" class="link-btn">官方控制台 ↗</a>
             </span>
           </div>
 

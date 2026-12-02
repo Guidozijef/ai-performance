@@ -60,9 +60,13 @@ export async function writeDataToTemplate(templateBuffer: ArrayBuffer, data: Rec
   for (const [cellRef, value] of Object.entries(data)) {
     const cell = worksheet.getCell(cellRef);
 
-    // 如果值是数字，尝试将其转换为 Number 类型，以便 Excel 能够正确识别为数值并应用公式计算
-    if (typeof value === "string" && value.trim() !== "" && !isNaN(Number(value))) {
+    // 如果值是合法有限数字，转换为 Number 类型，以便 Excel 正确识别为数值并参与公式计算
+    if (typeof value === "string" && value.trim() !== "" && !isNaN(Number(value)) && isFinite(Number(value))) {
       cell.value = Number(value);
+    } else if (typeof value === "string") {
+      // 安全防护（防公式注入 / Excel Formula Injection）：
+      // 若非数字文本以 =, +, -, @ 或前导制表符/回车开头，自动添加单引号转义为纯文本，防止 Excel 打开时误执行危险公式
+      cell.value = sanitizeFormulaText(value);
     } else {
       cell.value = value;
     }
@@ -97,6 +101,22 @@ export function downloadExcelFile(buffer: ArrayBuffer, fileName: string): void {
 }
 
 /**
+ * 防范 Excel 公式注入（Formula / CSV Injection）：
+ * 仅针对通用模板自由文本单元格，将危险前导字符（=, +, -, @, \t, \r）转为安全纯文本。
+ *
+ * @param rawValue 原始文本值
+ * @returns 安全处理后的文本值
+ */
+function sanitizeFormulaText(rawValue: string): string {
+  if (!rawValue) return "";
+  const trimmedStart = rawValue.replace(/^\s+/, "");
+  if (/^[=+\-@\t\r]/.test(trimmedStart) && isNaN(Number(trimmedStart))) {
+    return `'${rawValue}`;
+  }
+  return rawValue;
+}
+
+/**
  * 正式员工绩效表单任务字段定义
  */
 export interface PerformanceTask {
@@ -111,6 +131,10 @@ export interface PerformanceTask {
   time_standard: string; // 时间标准
   count_standard: string; // 数量标准
   quality_standard: string; // 质量标准
+  /** 可选元数据：AI 匹配命中的质量标准库分类名称（仅用于前端审计展示，不写入 Excel） */
+  matched_standard?: string;
+  /** 可选元数据：质量目标与标准的生成依据来源（standard_library-标准库命中 | last_month_style-承袭上月写法风格 | jx17_quantized-JX1.7四维量化新建，不写入 Excel） */
+  quality_source?: "standard_library" | "last_month_style" | "jx17_quantized";
 }
 
 /**
@@ -141,15 +165,19 @@ function escapeXml(str: string): string {
 }
 
 /**
- * 内部辅助：将一个字符串添加到 sharedStrings.xml 中（若已存在则复用），
- * 返回该字符串的索引（从 0 开始）
+ * 内部辅助：将一个纯文本字符串添加到 sharedStrings.xml 中（仅当存在不含 <rPr> 富文本覆盖的纯文本条目时才复用），
+ * 返回该字符串的索引（从 0 开始）。
+ * 说明：拒绝复用携带 <rPr> 富文本样式的旧条目，防止富文本内部字号/颜色覆盖单元格的宋体 10 号规范样式。
  */
 function upsertSharedString(ssXml: string, value: string): { index: number; newSsXml: string } {
   // 找到所有 <si>...</si> 条目
   const siMatches = [...ssXml.matchAll(/<si>[\s\S]*?<\/si>/g)];
   for (let i = 0; i < siMatches.length; i++) {
     const si = siMatches[i][0];
-    // 提取所有 <t>...</t> 中的文本（合并多段富文本）
+    // 关键防护：若旧条目包含 <rPr>（富文本内联字体/颜色/字号），绝不复用，避免破坏目标单元格的宋体 10 号样式
+    if (si.includes("<rPr>")) {
+      continue;
+    }
     const tParts = [...si.matchAll(/<t[^>]*>([\s\S]*?)<\/t>/g)];
     const existing = tParts
       .map((m) =>
@@ -166,7 +194,7 @@ function upsertSharedString(ssXml: string, value: string): { index: number; newS
     }
   }
 
-  // 字符串不存在：追加新条目到 </sst> 前
+  // 字符串不存在（或仅有富文本版本）：追加纯净无富文本覆盖的新条目到 </sst> 前
   const newSi = `<si><t xml:space="preserve">${escapeXml(value)}</t></si>`;
   let newSsXml = ssXml.replace(/<\/sst>/, `${newSi}</sst>`);
 
@@ -200,26 +228,80 @@ interface TaskResolvedStyles {
 }
 
 /**
- * 内部辅助：动态解析并确保工作表中的工作考核项与头部信息样式。
- * 针对用户上传的任意模板：
- * 1. 严格筛选非红色、非彩色、10-11pt 的宋体黑色字体 (Regular，不加粗) 用于考核任务项；
- * 2. 严格筛选非红色、12pt 的宋体黑色常规字体 (Regular，不加粗) 用于头部填写项（姓名、部门、岗位、考核人等）；
- * 3. 严格筛选上、下、左、右四边均具备完整细边框（border style="thin"）的边框配置，根除缺右边框问题；
- * 4. 分别精确定位垂直居中且开启自动换行 (wrapText) 的“居中对齐”与“居左对齐”样式；
- * 5. 【关键架构防护】：严格限定在 <cellXfs> 作用域内解析，杜绝与外部 <cellStyleXfs> 混淆，
- *    确保解析出的 styleId 与工作表中单元格的 s 属性 1:1 严格对齐；
- * 6. 若模板缺失对应样式，则动态、无侵入地在 <cellXfs> 追加规范样式，保证极端情况下亦 100% 合规。
+ * 内部辅助：判断某个 OOXML <font> 片段是否为“纯净黑色常规宋体且无主题字体覆盖（无 <scheme>）”的指定字号字体。
+ * 说明：若包含 <scheme val="minor"/>，Excel/WPS 会用主题默认字体（如等线/Calibri）覆盖“宋体”，因此必须严格排除。
+ *
+ * @param fontXml <font>...</font> 内部 XML
+ * @param targetSize 目标字号（工作考核项严格为 10，头部填写项为 12）
+ * @returns 是否完全符合要求
+ */
+function isPureBlackSimSunFont(fontXml: string, targetSize: number): boolean {
+  if (!fontXml) return false;
+
+  // 1. 严格匹配字体名称为 宋体 / SimSun，且严禁携带 <scheme .../> 主题覆盖标签
+  const isSimSun = /<name\s+val="(?:宋体|SimSun)"\s*\/>/i.test(fontXml);
+  const hasThemeSchemeOverride = /<scheme\b[^>]*\/>/i.test(fontXml);
+  if (!isSimSun || hasThemeSchemeOverride) return false;
+
+  // 2. 严格匹配目标字号（如 sz val="10" 或 "10.0"）
+  const sizeRe = new RegExp(`<sz\\s+val="${targetSize}(?:\\.0)?"\\s*\\/>`);
+  if (!sizeRe.test(fontXml)) return false;
+
+  // 3. 严禁加粗、斜体或下划线
+  if (/<b(?:\s*\/|\s|>)|<i(?:\s*\/|\s|>)|<u(?:\s*\/|\s|>)/i.test(fontXml)) {
+    return false;
+  }
+
+  // 4. 字体颜色必须为默认黑色（无 <color> 标签、或 rgb="FF000000"、或 theme="1" 无色偏、或 indexed="8"）
+  const colorMatch = fontXml.match(/<color\s+([^/>]+?)\/>/i);
+  if (colorMatch) {
+    const colorAttrs = colorMatch[1];
+    const isBlackRgb = /rgb="FF000000"/i.test(colorAttrs);
+    const isBlackTheme = /theme="1"/i.test(colorAttrs) && !/tint="/i.test(colorAttrs);
+    const isBlackIndexed = /indexed="8"/i.test(colorAttrs);
+    const isAutoColor = /auto="1"/i.test(colorAttrs);
+    if (!isBlackRgb && !isBlackTheme && !isBlackIndexed && !isAutoColor) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+/**
+ * 内部辅助：判断某个 OOXML <border> 片段是否具备四边完整细边框（left/right/top/bottom 均为 style="thin"）。
+ *
+ * @param borderXml <border>...</border> 内部 XML
+ * @returns 是否为标准四边细框
+ */
+function isPureFourSideThinBorder(borderXml: string): boolean {
+  return (
+    borderXml.includes('<left style="thin"') &&
+    borderXml.includes('<right style="thin"') &&
+    borderXml.includes('<top style="thin"') &&
+    borderXml.includes('<bottom style="thin"')
+  );
+}
+
+/**
+ * 内部辅助：动态解析并严格保证工作考核项与头部信息样式。
+ * 强制规范：
+ * 1. 工作考核项全部列严格使用「纯净宋体、10号字、常规不加粗、黑色、无底色填充 (fillId="0")、四边完整细边框 (thin)、垂直居中、自动换行」，
+ *    并彻底剔除 <scheme val="minor"/> 防止 Excel/WPS 回落为等线或 Calibri；
+ * 2. 质量目标（I列）与质量标准（L列）严格水平居左对齐 (horizontal="left")；
+ * 3. 工作考核项其余所有列（A~H、J、K）严格水平居中对齐 (horizontal="center")；
+ * 4. 头部填写项（D3/H3/L3/D4/H4/L4）采用纯净宋体 12 号常规黑色居中样式；
+ * 5. 若任何模板（含用户上传的自定义模板）缺少上述精确字体、边框或单元格格式，则无损动态注入至 xl/styles.xml，
+ *    确保 100% 导出符合企业排版标准。
  *
  * @param stylesXml xl/styles.xml 原始文本
- * @returns TaskResolvedStyles 包含解析出的居中样式 ID、居左样式 ID、头部12号字样式 ID 与可能更新的 styles.xml
+ * @returns TaskResolvedStyles 包含解析出的居中样式 ID、居左样式 ID、头部 12 号样式 ID 与可能更新的 styles.xml
  */
 function resolveTaskStyles(stylesXml: string): TaskResolvedStyles {
   const fonts = [...stylesXml.matchAll(/<font>([\s\S]*?)<\/font>/g)].map((m) => m[1]);
   const borders = [...stylesXml.matchAll(/<border[^>]*>([\s\S]*?)<\/border>/g)].map((m) => m[1]);
 
-  // ★ 核心修复：仅提取 <cellXfs> 作用域内的单元格格式，绝不匹配外部的 <cellStyleXfs>
-  // Excel/WPS 中的单元格样式属性 s 严格对应 <cellXfs> 的 0-based 下标。若匹配到 <cellStyleXfs>，
-  // 会导致样式下标偏移（如偏移 49），使原本居左的样式错误指向百分比居中样式。
+  // ★ 核心架构防护：仅解析 <cellXfs> 作用域，绝不匹配外部 <cellStyleXfs>，保证 styleId 与单元格 s 属性 1:1 对齐
   const cellXfsMatch = stylesXml.match(/<cellXfs[^>]*>([\s\S]*?)<\/cellXfs>/);
   const cellXfsInner = cellXfsMatch ? cellXfsMatch[1] : "";
   const cellXfs = [...cellXfsInner.matchAll(/<xf\s+([^>]+?)(?:\/>|>([\s\S]*?)<\/xf>)/gs)];
@@ -232,111 +314,105 @@ function resolveTaskStyles(stylesXml: string): TaskResolvedStyles {
     const attrs = cellXfs[i][1];
     const inner = cellXfs[i][2] || "";
 
-    const fontIdMatch = attrs.match(/fontId="(\d+)"/);
-    const borderIdMatch = attrs.match(/borderId="(\d+)"/);
+    const fontIdMatch = attrs.match(/\bfontId="(\d+)"/);
+    const borderIdMatch = attrs.match(/\bborderId="(\d+)"/);
+    const fillIdMatch = attrs.match(/\bfillId="(\d+)"/);
     if (!fontIdMatch || !borderIdMatch) continue;
+
+    // 仅选用无背景底色填充（fillId="0"）且通用文本格式（numFmtId="0"）的样式，避免误带背景底纹或日期/百分比掩码
+    if (fillIdMatch && fillIdMatch[1] !== "0") continue;
+    if (!/\bnumFmtId="0"/.test(attrs)) continue;
 
     const fontId = parseInt(fontIdMatch[1], 10);
     const borderId = parseInt(borderIdMatch[1], 10);
     const font = fonts[fontId] || "";
     const border = borders[borderId] || "";
 
-    // 1. 字体颜色安全审计：严禁红色或醒目提示色（如 FFFF0000、FFC00000、FF9C0006 等），且常规内容必须不加粗
-    const isRed = font.includes("FFFF0000") || font.includes("FFC00000") || font.includes("FF9C0006");
-    const isBold = font.includes("<b/>") || font.includes("<b>");
-    if (isRed || isBold) continue;
+    // 必须具备完整的四边 thin 细边框
+    if (!isPureFourSideThinBorder(border)) continue;
 
-    // 2. 边框完整性审计：四边（left, right, top, bottom）必须均显式声明了 style 边框线，杜绝缺边框
-    const hasLeft = border.includes("<left style=");
-    const hasRight = border.includes("<right style=");
-    const hasTop = border.includes("<top style=");
-    const hasBottom = border.includes("<bottom style=");
-    if (!hasLeft || !hasRight || !hasTop || !hasBottom) continue;
-
-    // 3. 数字格式审计：优先匹配通用常规格式 (numFmtId="0")，避免误用百分比或特定日期格式
-    const isGeneralFmt = attrs.includes('numFmtId="0"');
-    if (!isGeneralFmt) continue;
-
-    // 4. 任务项基础排版审计：必须开启文字自动换行与垂直居中（任务项为 10号常规字）
     const hasWrap = inner.includes('wrapText="1"');
     const isVcenter = inner.includes('vertical="center"');
-    if (hasWrap && isVcenter) {
-      if (inner.includes('horizontal="center"')) {
-        if (centerStyleId === -1 || fontId === 19) {
-          centerStyleId = i;
-        }
+    const isHCenter = inner.includes('horizontal="center"');
+    const isHLeft = inner.includes('horizontal="left"');
+
+    // 1. 严格匹配工作考核项样式：纯宋体 10 号黑色常规字体（无 scheme 主题覆盖）+ 自动换行 + 垂直居中
+    if (hasWrap && isVcenter && isPureBlackSimSunFont(font, 10)) {
+      if (isHCenter && centerStyleId === -1) {
+        centerStyleId = i;
       }
-      if (inner.includes('horizontal="left"')) {
-        if (leftStyleId === -1 || fontId === 19) {
-          leftStyleId = i;
-        }
+      if (isHLeft && leftStyleId === -1) {
+        leftStyleId = i;
       }
     }
 
-    // 5. 头部填写项样式匹配（必须为 12号字，黑色宋体常规不加粗，居中对齐）
-    const isSz12 = font.includes('sz val="12"') || font.includes('sz val="12.0"');
-    const isCenter = inner.includes('horizontal="center"');
-    if (isSz12 && isCenter) {
-      if (headerStyleId === -1 || fontId === 21) {
+    // 2. 匹配头部信息填写区样式：纯宋体 12 号黑色常规字体 + 居中对齐
+    if (isVcenter && isHCenter && isPureBlackSimSunFont(font, 12)) {
+      if (headerStyleId === -1) {
         headerStyleId = i;
       }
     }
   }
 
-  // 6. 兜底保护：若用户上传的精简模板未预置对应对齐样式，安全无损追加到 <cellXfs>
+  // 3. 兜底合成：若模板缺失纯净宋体 10 号居中/居左或 12 号头部样式，无损追加至 styles.xml
   let newStylesXml: string | undefined = undefined;
   if (centerStyleId === -1 || leftStyleId === -1 || headerStyleId === -1) {
     let workingXml = stylesXml;
-    let blackFontId = -1;
-    let blackFont12Id = -1;
-    for (let f = 0; f < fonts.length; f++) {
-      const font = fonts[f];
-      const isRed = font.includes("FFFF0000") || font.includes("FFC00000") || font.includes("FF9C0006");
-      const isBold = font.includes("<b/>") || font.includes("<b>");
-      if (!isRed && !isBold) {
-        if (blackFontId === -1) blackFontId = f;
-        if (f === 19) blackFontId = f;
-        const isSz12 = font.includes('sz val="12"') || font.includes('sz val="12.0"');
-        if (isSz12) {
-          if (blackFont12Id === -1 || f === 21) blackFont12Id = f;
-        }
-      }
-    }
-    if (blackFontId === -1) blackFontId = 0;
-    if (blackFont12Id === -1) blackFont12Id = blackFontId;
-
-    let thinBorderId = -1;
-    for (let b = 0; b < borders.length; b++) {
-      const border = borders[b];
-      if (border.includes("<left style=") && border.includes("<right style=") && border.includes("<top style=") && border.includes("<bottom style=")) {
-        thinBorderId = b;
-        if (b === 5) break;
-      }
-    }
-    if (thinBorderId === -1) thinBorderId = 0;
-
+    let currentFontsCount = fonts.length;
+    let currentBordersCount = borders.length;
     let currentCellXfsCount = cellXfs.length;
 
+    // 3.1 查找或注入纯净宋体 10 号黑色常规字体（不含 <scheme> 标签）
+    let simSun10FontId = fonts.findIndex((f) => isPureBlackSimSunFont(f, 10));
+    if (simSun10FontId === -1) {
+      simSun10FontId = currentFontsCount++;
+      const font10Xml = `<font><sz val="10"/><color rgb="FF000000"/><name val="宋体"/><charset val="134"/></font>`;
+      workingXml = workingXml.replace(/<\/fonts>/, `${font10Xml}</fonts>`);
+      workingXml = workingXml.replace(/(<fonts\b[^>]*\bcount=")(\d+)(")/, (_, p1, c, p3) => `${p1}${parseInt(c, 10) + 1}${p3}`);
+    }
+
+    // 3.2 查找或注入纯净宋体 12 号黑色常规字体（用于头部填写区）
+    let simSun12FontId = fonts.findIndex((f) => isPureBlackSimSunFont(f, 12));
+    if (simSun12FontId === -1) {
+      simSun12FontId = currentFontsCount++;
+      const font12Xml = `<font><sz val="12"/><color rgb="FF000000"/><name val="宋体"/><charset val="134"/></font>`;
+      workingXml = workingXml.replace(/<\/fonts>/, `${font12Xml}</fonts>`);
+      workingXml = workingXml.replace(/(<fonts\b[^>]*\bcount=")(\d+)(")/, (_, p1, c, p3) => `${p1}${parseInt(c, 10) + 1}${p3}`);
+    }
+
+    // 3.3 查找或注入四边完整细边框
+    let thinBorderId = borders.findIndex((b) => isPureFourSideThinBorder(b));
+    if (thinBorderId === -1) {
+      thinBorderId = currentBordersCount++;
+      const thinBorderXml = `<border><left style="thin"><color auto="1"/></left><right style="thin"><color auto="1"/></right><top style="thin"><color auto="1"/></top><bottom style="thin"><color auto="1"/></bottom><diagonal/></border>`;
+      workingXml = workingXml.replace(/<\/borders>/, `${thinBorderXml}</borders>`);
+      workingXml = workingXml.replace(/(<borders\b[^>]*\bcount=")(\d+)(")/, (_, p1, c, p3) => `${p1}${parseInt(c, 10) + 1}${p3}`);
+    }
+
+    // 3.4 注入缺失的工作考核项居中样式（宋体 10 号、居中、自动换行、全细框）
     if (centerStyleId === -1) {
       centerStyleId = currentCellXfsCount++;
-      const centerXml = `<xf numFmtId="0" fontId="${blackFontId}" fillId="0" borderId="${thinBorderId}" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>`;
+      const centerXml = `<xf numFmtId="0" fontId="${simSun10FontId}" fillId="0" borderId="${thinBorderId}" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>`;
       workingXml = workingXml.replace(/<\/cellXfs>/, `${centerXml}</cellXfs>`);
-      workingXml = workingXml.replace(/(<cellXfs\s+count=")(\d+)(")/, (_, p1, c, p3) => `${p1}${parseInt(c, 10) + 1}${p3}`);
+      workingXml = workingXml.replace(/(<cellXfs\b[^>]*\bcount=")(\d+)(")/, (_, p1, c, p3) => `${p1}${parseInt(c, 10) + 1}${p3}`);
     }
 
+    // 3.5 注入缺失的工作考核项居左样式（质量目标/质量标准专用：宋体 10 号、居左、自动换行、全细框）
     if (leftStyleId === -1) {
       leftStyleId = currentCellXfsCount++;
-      const leftXml = `<xf numFmtId="0" fontId="${blackFontId}" fillId="0" borderId="${thinBorderId}" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center" wrapText="1"/></xf>`;
+      const leftXml = `<xf numFmtId="0" fontId="${simSun10FontId}" fillId="0" borderId="${thinBorderId}" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center" wrapText="1"/></xf>`;
       workingXml = workingXml.replace(/<\/cellXfs>/, `${leftXml}</cellXfs>`);
-      workingXml = workingXml.replace(/(<cellXfs\s+count=")(\d+)(")/, (_, p1, c, p3) => `${p1}${parseInt(c, 10) + 1}${p3}`);
+      workingXml = workingXml.replace(/(<cellXfs\b[^>]*\bcount=")(\d+)(")/, (_, p1, c, p3) => `${p1}${parseInt(c, 10) + 1}${p3}`);
     }
 
+    // 3.6 注入缺失的头部填写区 12 号宋体居中样式
     if (headerStyleId === -1) {
       headerStyleId = currentCellXfsCount++;
-      const headerXml = `<xf numFmtId="0" fontId="${blackFont12Id}" fillId="0" borderId="${thinBorderId}" xfId="0" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>`;
+      const headerXml = `<xf numFmtId="0" fontId="${simSun12FontId}" fillId="0" borderId="${thinBorderId}" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>`;
       workingXml = workingXml.replace(/<\/cellXfs>/, `${headerXml}</cellXfs>`);
-      workingXml = workingXml.replace(/(<cellXfs\s+count=")(\d+)(")/, (_, p1, c, p3) => `${p1}${parseInt(c, 10) + 1}${p3}`);
+      workingXml = workingXml.replace(/(<cellXfs\b[^>]*\bcount=")(\d+)(")/, (_, p1, c, p3) => `${p1}${parseInt(c, 10) + 1}${p3}`);
     }
+
     newStylesXml = workingXml;
   }
 
@@ -409,18 +485,20 @@ function updateRowHeight(sheetXml: string, rn: number, height: number): string {
  * @returns 替换更新后的 sheet XML 内容
  */
 function patchCellStrWithStyle(sheetXml: string, cellRef: string, strIndex: number, styleId?: number): string {
-  const re = new RegExp(`(<c r="${cellRef}")(?: s="(\\d+)")?(?: t="[^"]*")?(>(?:<v>[^<]*<\\/v>)?<\\/c>|\\/>)`, "g");
+  // 兼容任意属性顺序（如 s/t 互换）及内联富文本/公式节点，杜绝重复插入单元格
+  const re = new RegExp(`<c\\s+r="${cellRef}"([^>]*?)(?:\\/>|>[\\s\\S]*?<\\/c>)`, "g");
   let matched = false;
-  const result = sheetXml.replace(re, (_, prefix, originalStyleId) => {
+  const result = sheetXml.replace(re, (_, rawAttrs: string) => {
     matched = true;
-    // 优先使用显式指定的 styleId，若未指定则安全保留原本单元格携带的样式 ID
+    const origStyleMatch = rawAttrs.match(/\bs="(\d+)"/);
+    const originalStyleId = origStyleMatch ? origStyleMatch[1] : undefined;
     const finalStyleId = styleId !== undefined ? styleId : originalStyleId;
     const sAttr = finalStyleId !== undefined ? ` s="${finalStyleId}"` : "";
-    return `${prefix}${sAttr} t="s"><v>${strIndex}</v></c>`;
+    return `<c r="${cellRef}"${sAttr} t="s"><v>${strIndex}</v></c>`;
   });
   if (matched) return result;
 
-  // 兜底防御：若单元格在对应行中完全缺失，安全插入到对应行内
+  // 兜底防御：若单元格在对应行中完全缺失，安全插入到对应行内（保持列号升序）
   const colMatch = cellRef.match(/^([A-Z]+)(\d+)$/);
   if (!colMatch) return sheetXml;
   const col = colMatch[1];
@@ -431,7 +509,7 @@ function patchCellStrWithStyle(sheetXml: string, cellRef: string, strIndex: numb
     const newCellXml = `<c r="${cellRef}"${sAttr} t="s"><v>${strIndex}</v></c>`;
     const cells = [...inner.matchAll(/<c r="([A-Z]+)\d+"[^>]*>[\s\S]*?<\/c>|<c r="([A-Z]+)\d+"[^>]*\/>/g)];
     for (const c of cells) {
-      const cCol = c[1] || "";
+      const cCol = c[1] || c[2] || "";
       if (cCol.length > col.length || (cCol.length === col.length && cCol > col)) {
         const idx = inner.indexOf(c[0]);
         return `${openTag}${inner.slice(0, idx)}${newCellXml}${inner.slice(idx)}${closeTag}`;
@@ -452,13 +530,15 @@ function patchCellStrWithStyle(sheetXml: string, cellRef: string, strIndex: numb
  * @returns 替换更新后的 sheet XML 内容
  */
 function patchCellNumWithStyle(sheetXml: string, cellRef: string, num: number, styleId?: number): string {
-  const re = new RegExp(`(<c r="${cellRef}")(?: s="(\\d+)")?(?: t="[^"]*")?(>(?:<v>[^<]*<\\/v>)?<\\/c>|\\/>)`, "g");
+  const re = new RegExp(`<c\\s+r="${cellRef}"([^>]*?)(?:\\/>|>[\\s\\S]*?<\\/c>)`, "g");
   let matched = false;
-  const result = sheetXml.replace(re, (_, prefix, originalStyleId) => {
+  const result = sheetXml.replace(re, (_, rawAttrs: string) => {
     matched = true;
+    const origStyleMatch = rawAttrs.match(/\bs="(\d+)"/);
+    const originalStyleId = origStyleMatch ? origStyleMatch[1] : undefined;
     const finalStyleId = styleId !== undefined ? styleId : originalStyleId;
     const sAttr = finalStyleId !== undefined ? ` s="${finalStyleId}"` : "";
-    return `${prefix}${sAttr}><v>${num}</v></c>`;
+    return `<c r="${cellRef}"${sAttr}><v>${num}</v></c>`;
   });
   if (matched) return result;
 
@@ -472,7 +552,7 @@ function patchCellNumWithStyle(sheetXml: string, cellRef: string, num: number, s
     const newCellXml = `<c r="${cellRef}"${sAttr}><v>${num}</v></c>`;
     const cells = [...inner.matchAll(/<c r="([A-Z]+)\d+"[^>]*>[\s\S]*?<\/c>|<c r="([A-Z]+)\d+"[^>]*\/>/g)];
     for (const c of cells) {
-      const cCol = c[1] || "";
+      const cCol = c[1] || c[2] || "";
       if (cCol.length > col.length || (cCol.length === col.length && cCol > col)) {
         const idx = inner.indexOf(c[0]);
         return `${openTag}${inner.slice(0, idx)}${newCellXml}${inner.slice(idx)}${closeTag}`;
@@ -491,11 +571,13 @@ function patchCellNumWithStyle(sheetXml: string, cellRef: string, num: number, s
  * @returns 替换更新后的 sheet XML 内容
  */
 function patchCellEmpty(sheetXml: string, cellRef: string, styleId?: number): string {
-  const re = new RegExp(`(<c r="${cellRef}")(?: s="(\\d+)")?(?: t="[^"]*")?(>(?:<v>[^<]*<\\/v>)?<\\/c>|\\/>)`, "g");
-  return sheetXml.replace(re, (_, prefix, originalStyleId) => {
+  const re = new RegExp(`<c\\s+r="${cellRef}"([^>]*?)(?:\\/>|>[\\s\\S]*?<\\/c>)`, "g");
+  return sheetXml.replace(re, (_, rawAttrs: string) => {
+    const origStyleMatch = rawAttrs.match(/\bs="(\d+)"/);
+    const originalStyleId = origStyleMatch ? origStyleMatch[1] : undefined;
     const finalStyleId = styleId !== undefined ? styleId : originalStyleId;
     const sAttr = finalStyleId !== undefined ? ` s="${finalStyleId}"` : "";
-    return `${prefix}${sAttr}/>`;
+    return `<c r="${cellRef}"${sAttr}/>`;
   });
 }
 
@@ -905,100 +987,445 @@ export async function writePerformanceToTemplate(templateBuffer: ArrayBuffer, na
 }
 
 /**
- * 从已填写的正式员工绩效 Excel 中读取姓名、岗位及工作考核任务项
- *
- * @param file 历史绩效 Excel 文件
- * @returns Promise<{ name: string; position: string; company?: string; department?: string; evaluator?: string; evaluatorDepartment?: string; evaluatorPosition?: string; tasks: PerformanceTask[] }>
+ * 从上月绩效 Excel 导入解析得到的完整结果定义
  */
-export async function readPerformanceFromExcel(file: File): Promise<{
+export interface PerformanceImportResult {
+  /** 被考核人姓名 */
   name: string;
+  /** 被考核人岗位/职位 */
   position: string;
+  /** 所属公司 */
   company?: string;
+  /** 被考核人所属部门 */
   department?: string;
+  /** 考核人姓名 */
   evaluator?: string;
+  /** 考核人所属部门 */
   evaluatorDepartment?: string;
+  /** 考核人岗位/职位 */
   evaluatorPosition?: string;
+  /** 解析出的上月工作考核任务列表 */
   tasks: PerformanceTask[];
-}> {
-  const workbook = new ExcelJS.Workbook();
-  const arrayBuffer = await file.arrayBuffer();
-  await workbook.xlsx.load(arrayBuffer);
+  /** 实际命中的工作表名称 */
+  sourceSheetName?: string;
+  /** 成功自动识别并提取到的头部字段中文名称列表，用于界面回填反馈 */
+  extractedHeaderFields?: string[];
+}
 
-  const sheetName = "绩效计划表（基层员工）";
-  const worksheet = workbook.getWorksheet(sheetName) || workbook.worksheets[0];
-  if (!worksheet) {
-    throw new Error("未能在导入的 Excel 中找到有效的工作表 (Worksheet)。");
+/** 视为纯表头标签或无效占位的文本集合，避免把标签误当成字段值回填 */
+const HEADER_LABEL_PLACEHOLDER_RE = /^(所属公司|公司名称|公司|被考核人|被考评人|员工姓名|姓名|考核人|考评人|评价人|直接上级|所属部门|部门|岗位|职位|岗位名称|职务|考核周期|\/|-|—|无|待填|请填写)$/;
+
+/**
+ * 清洗从表头区域提取到的候选值文本，过滤空白、占位符与纯标签文本。
+ *
+ * @param raw 原始单元格文本
+ * @returns 有效值文本，无效则返回空字符串
+ */
+function sanitizeHeaderValue(raw: string): string {
+  const cleaned = raw.replace(/\u00A0/g, " ").trim();
+  if (!cleaned) return "";
+  if (HEADER_LABEL_PLACEHOLDER_RE.test(cleaned)) return "";
+  // 排除如 "年   月   日至..." 这类空日期模板占位
+  if (/^年\s*月\s*日/.test(cleaned)) return "";
+  return cleaned;
+}
+
+/**
+ * 在指定工作表的指定行中，根据标签列号向右穿透合并单元格寻找紧邻的真实值单元格文本。
+ * 兼容“标签与值在同一单元格（如 所属公司：XXX）”以及“标签合并多列、值在下一独立合并区”两种常见版式。
+ *
+ * @param row ExcelJS 行对象
+ * @param labelCol 标签所在列号（1-based）
+ * @param labelCellText 标签单元格完整文本
+ * @param labelPattern 匹配该标签的正则，用于剥离同行内联前缀
+ * @param maxCol 扫描最大列数
+ * @returns 提取到的有效字段值，未找到返回空字符串
+ */
+function findValueNextToHeaderLabel(
+  row: ExcelJS.Row,
+  labelCol: number,
+  labelCellText: string,
+  labelPattern: RegExp,
+  maxCol: number,
+): string {
+  // 1. 优先检测是否属于“标签：值”同一单元格内联写法（如 "所属公司：四川久宏川科技有限公司"）
+  const inlineMatch = labelCellText.match(/[:：]\s*(.+)$/);
+  if (inlineMatch && inlineMatch[1]) {
+    const inlineVal = sanitizeHeaderValue(inlineMatch[1]);
+    if (inlineVal) return inlineVal;
   }
 
-  // 读取头部字段：所属公司(D2)、被考核人(D3)、所属部门(H3)、岗位(L3)、考核人(D4)、考核人部门(H4)、考核人岗位(L4)
-  const company = String(worksheet.getCell("D2").value || "").trim();
-  const name = String(worksheet.getCell("D3").value || "").trim();
-  const department = String(worksheet.getCell("H3").value || "").trim();
-  const position = String(worksheet.getCell("L3").value || "").trim();
-  const evaluator = String(worksheet.getCell("D4").value || "").trim();
-  const evaluatorDepartment = String(worksheet.getCell("H4").value || "").trim();
-  const evaluatorPosition = String(worksheet.getCell("L4").value || "").trim();
+  // 若无冒号但标签后紧跟额外有效文本（且不是其他标签），也尝试剥离标签提取
+  const strippedInline = sanitizeHeaderValue(labelCellText.replace(labelPattern, "").replace(/^[:：\s]+/, ""));
+  if (strippedInline && strippedInline !== labelCellText.trim()) {
+    return strippedInline;
+  }
+
+  // 2. 向右扫描，跳过与标签单元格共享同一合并主格 (master) 的列，读取第一个独立有效值
+  const labelMasterAddress = row.getCell(labelCol).master.address;
+  const maxScanCol = Math.min(maxCol, labelCol + 8);
+  for (let c = labelCol + 1; c <= maxScanCol; c++) {
+    const candidateCell = row.getCell(c);
+    // 跳过仍属于标签合并区域内部的列
+    if (candidateCell.master.address === labelMasterAddress) {
+      continue;
+    }
+
+    const rawText = extractCellText(candidateCell);
+    // 如果向右碰到下一个已知的表头标签（如“所属部门”、“岗位”），说明当前字段在表中本身为空，应立即停止扫描
+    if (HEADER_LABEL_PLACEHOLDER_RE.test(rawText.replace(/[:：\s]/g, ""))) {
+      return "";
+    }
+
+    const validVal = sanitizeHeaderValue(rawText);
+    if (validVal) {
+      return validVal;
+    }
+
+    // 读取完紧邻标签右侧的第一个独立值单元格（无论合并几列）后，若该值槽为空则不再跨槽误读下一字段
+    const valueSlotMaster = candidateCell.master.address;
+    while (c + 1 <= maxScanCol && row.getCell(c + 1).master.address === valueSlotMaster) {
+      c++;
+    }
+    return "";
+  }
+
+  return "";
+}
+
+/**
+ * 从单个工作表中智能提取头部元数据（所属公司、被考核人、部门、岗位/职位、考核人、考核人部门、考核人岗位/职位）。
+ * 采用“标签语义扫描 + 合并单元格穿透 + JX1.7 标准坐标兜底”三级策略，兼容多种企业绩效表单版式。
+ *
+ * @param worksheet ExcelJS 工作表对象
+ * @returns 解析出的头部字段集合
+ */
+function extractHeadersFromWorksheet(worksheet: ExcelJS.Worksheet): {
+  company: string;
+  name: string;
+  department: string;
+  position: string;
+  evaluator: string;
+  evaluatorDepartment: string;
+  evaluatorPosition: string;
+} {
+  let company = "";
+  let name = "";
+  let department = "";
+  let position = "";
+  let evaluator = "";
+  let evaluatorDepartment = "";
+  let evaluatorPosition = "";
+
+  const maxHeaderRow = Math.min(worksheet.rowCount || 12, 12);
+  const maxCol = Math.max(worksheet.columnCount || 12, 14);
+
+  // 记录被考核人行号与考核人行号，便于精准区分“被考核人部门/岗位”与“考核人部门/岗位”
+  let employeeRowNum = -1;
+  let evaluatorRowNum = -1;
+
+  for (let r = 1; r <= maxHeaderRow; r++) {
+    const row = worksheet.getRow(r);
+    const visitedMasters = new Set<string>();
+
+    // 第一遍扫描当前行，先识别行身份（被考核人行 / 考核人行 / 所属公司行）
+    for (let c = 1; c <= maxCol; c++) {
+      const cell = row.getCell(c);
+      // 注意：纵向合并单元格（如 JX1.7 中的 G3:G4 "所属部门"、K3:K4 "岗位"）在同行只去重横向合并，
+      // 保留第 4 行读取其纵向合并标签的能力！
+      const rowMasterKey = `${r}:${cell.master.address}`;
+      if (visitedMasters.has(rowMasterKey)) continue;
+      visitedMasters.add(rowMasterKey);
+
+      const rawText = extractCellText(cell);
+      if (!rawText) continue;
+      const compact = rawText.replace(/\s+/g, "");
+
+      if (/^(所属公司|公司名称|公司)(?:[:：]|$)/.test(compact) && !company) {
+        company = findValueNextToHeaderLabel(row, c, rawText, /^(所属公司|公司名称|公司)/, maxCol);
+      } else if (/^(被考核人|被考评人|员工姓名|姓名)(?:[:：]|$)/.test(compact)) {
+        employeeRowNum = r;
+        if (!name) {
+          name = findValueNextToHeaderLabel(row, c, rawText, /^(被考核人|被考评人|员工姓名|姓名)/, maxCol);
+        }
+      } else if (/^(考核人|考评人|评价人|直接上级)(?:[:：]|$)/.test(compact) && !compact.includes("被考核") && !compact.includes("被考评")) {
+        evaluatorRowNum = r;
+        if (!evaluator) {
+          evaluator = findValueNextToHeaderLabel(row, c, rawText, /^(考核人|考评人|评价人|直接上级)/, maxCol);
+        }
+      } else if (/^考核人(?:所属)?部门(?:[:：]|$)/.test(compact) && !evaluatorDepartment) {
+        evaluatorDepartment = findValueNextToHeaderLabel(row, c, rawText, /^考核人(?:所属)?部门/, maxCol);
+      } else if (/^考核人(?:岗位|职位|职务)(?:[:：]|$)/.test(compact) && !evaluatorPosition) {
+        evaluatorPosition = findValueNextToHeaderLabel(row, c, rawText, /^考核人(?:岗位|职位|职务)/, maxCol);
+      }
+    }
+
+    // 第二遍扫描当前行，按行归属提取“所属部门”与“岗位/职位”
+    visitedMasters.clear();
+    for (let c = 1; c <= maxCol; c++) {
+      const cell = row.getCell(c);
+      const rowMasterKey = `${r}:${cell.master.address}`;
+      if (visitedMasters.has(rowMasterKey)) continue;
+      visitedMasters.add(rowMasterKey);
+
+      const rawText = extractCellText(cell);
+      if (!rawText) continue;
+      const compact = rawText.replace(/\s+/g, "");
+
+      if (/^(所属部门|部门名称|部门)(?:[:：]|$)/.test(compact)) {
+        const val = findValueNextToHeaderLabel(row, c, rawText, /^(所属部门|部门名称|部门)/, maxCol);
+        if (val) {
+          if (r === evaluatorRowNum) {
+            if (!evaluatorDepartment) evaluatorDepartment = val;
+          } else if (r === employeeRowNum || !department) {
+            department = val;
+          } else if (!evaluatorDepartment) {
+            evaluatorDepartment = val;
+          }
+        }
+      } else if (/^(岗位名称|岗位|职位名称|职位|职务)(?:[:：]|$)/.test(compact)) {
+        const val = findValueNextToHeaderLabel(row, c, rawText, /^(岗位名称|岗位|职位名称|职位|职务)/, maxCol);
+        if (val) {
+          if (r === evaluatorRowNum) {
+            if (!evaluatorPosition) evaluatorPosition = val;
+          } else if (r === employeeRowNum || !position) {
+            position = val;
+          } else if (!evaluatorPosition) {
+            evaluatorPosition = val;
+          }
+        }
+      }
+    }
+  }
+
+  // 坐标兜底：若部分字段未能通过标签定位，回落至公司标准模板 JX1.6/JX1.7 固定单元格坐标，且严格使用 extractCellText 解析 RichText/公式
+  if (!company) company = sanitizeHeaderValue(extractCellText(worksheet.getCell("D2")));
+  if (!name) name = sanitizeHeaderValue(extractCellText(worksheet.getCell("D3")));
+  if (!department) department = sanitizeHeaderValue(extractCellText(worksheet.getCell("H3")));
+  if (!position) position = sanitizeHeaderValue(extractCellText(worksheet.getCell("L3")));
+  if (!evaluator) evaluator = sanitizeHeaderValue(extractCellText(worksheet.getCell("D4")));
+  if (!evaluatorDepartment) evaluatorDepartment = sanitizeHeaderValue(extractCellText(worksheet.getCell("H4")));
+  if (!evaluatorPosition) evaluatorPosition = sanitizeHeaderValue(extractCellText(worksheet.getCell("L4")));
+
+  return {
+    company,
+    name,
+    department,
+    position,
+    evaluator,
+    evaluatorDepartment,
+    evaluatorPosition,
+  };
+}
+
+/**
+ * 从指定工作表中解析工作考核任务项列表（兼容 RichText 与公式单元格，动态识别表头起始行）。
+ *
+ * @param worksheet ExcelJS 工作表对象
+ * @returns 解析出的任务项数组
+ */
+function extractTasksFromWorksheet(worksheet: ExcelJS.Worksheet): PerformanceTask[] {
+  // 动态探测任务表头行及各列索引（默认兼容 JX1.7 标准列位 1~12）
+  let startRowNum = 10;
+  let colSeq = 1;
+  let colType = 2;
+  let colLevel = 3;
+  let colWeight = 4;
+  let colCategory = 5;
+  let colDesc = 6;
+  let colTimeTarget = 7;
+  let colCountTarget = 8;
+  let colQualityTarget = 9;
+  let colTimeStd = 10;
+  let colCountStd = 11;
+  let colQualityStd = 12;
+
+  const maxScan = Math.min(worksheet.rowCount || 15, 15);
+  for (let r = 1; r <= maxScan; r++) {
+    const row = worksheet.getRow(r);
+    let hasTaskHeader = false;
+    row.eachCell({ includeEmpty: false }, (cell, colNumber) => {
+      const txt = extractCellText(cell).replace(/\s+/g, "");
+      if (txt === "解释说明" || txt === "质量目标" || txt === "所属板块") {
+        hasTaskHeader = true;
+      }
+      if (txt === "序号") colSeq = colNumber;
+      else if (txt === "指标类型") colType = colNumber;
+      else if (txt === "指标等级") colLevel = colNumber;
+      else if (txt === "权重") colWeight = colNumber;
+      else if (txt === "所属板块") colCategory = colNumber;
+      else if (txt === "解释说明") colDesc = colNumber;
+      else if (txt === "时间目标") colTimeTarget = colNumber;
+      else if (txt === "数量目标") colCountTarget = colNumber;
+      else if (txt === "质量目标") colQualityTarget = colNumber;
+      else if (txt === "时间标准") colTimeStd = colNumber;
+      else if (txt === "数量标准") colCountStd = colNumber;
+      else if (txt === "质量标准") colQualityStd = colNumber;
+    });
+    if (hasTaskHeader) {
+      startRowNum = r + 1;
+      break;
+    }
+  }
 
   const tasks: PerformanceTask[] = [];
-  let rowNum = 10;
+  let rowNum = startRowNum;
+  const maxRowLimit = Math.min(worksheet.rowCount || 60, startRowNum + 40);
 
-  while (true) {
+  while (rowNum <= maxRowLimit) {
     const row = worksheet.getRow(rowNum);
-    const seqVal = row.getCell(1).value;
-    const typeVal = String(row.getCell(2).value || "").trim();
+    const seqVal = extractCellText(row.getCell(colSeq));
+    const typeVal = extractCellText(row.getCell(colType));
+    const levelVal = extractCellText(row.getCell(colLevel));
+    const descVal = extractCellText(row.getCell(colDesc));
 
-    // 如果序号为空，或者指标类型为"固定项"，说明工作考核项已读完，跳出循环
-    if (seqVal === null || seqVal === undefined || seqVal === "" || typeVal === "固定项") {
+    // 如果序号为空，或者指标类型为“固定项”，或进入“职能部门考核项”板块，说明工作考核项已读完
+    if (
+      !seqVal ||
+      typeVal === "固定项" ||
+      seqVal.includes("职能部门") ||
+      levelVal === "临时新增工作" ||
+      levelVal === "常规类工作"
+    ) {
       break;
     }
 
-    // 尝试读取权重值并统一化
+    // 跳过空白模板占位示例行（例如模板原生的“有分类则填写，无分类用/填充”且无实际工作描述）
+    const catVal = extractCellText(row.getCell(colCategory));
+    if (!descVal && catVal.includes("有分类则填写")) {
+      rowNum++;
+      continue;
+    }
+
+    // 解析权重值并规范化为小数（0~1）或“扣分项”
     let weightVal: number | string = 0.25;
-    const rawWeight = row.getCell(4).value;
-    if (typeof rawWeight === "string") {
-      const clean = rawWeight.trim();
-      if (clean === "扣分项" || clean.includes("扣分")) {
+    const rawWeightCell = row.getCell(colWeight);
+    const rawWeight = rawWeightCell.value;
+    if (typeof rawWeight === "number") {
+      weightVal = rawWeight > 1 ? rawWeight / 100 : rawWeight;
+    } else if (rawWeight && typeof rawWeight === "object" && "result" in rawWeight && typeof (rawWeight as { result?: unknown }).result === "number") {
+      const res = (rawWeight as { result: number }).result;
+      weightVal = res > 1 ? res / 100 : res;
+    } else {
+      const weightText = extractCellText(rawWeightCell);
+      if (weightText === "扣分项" || weightText.includes("扣分")) {
         weightVal = "扣分项";
-      } else {
-        const parsed = parseFloat(clean.replace("%", ""));
+      } else if (weightText) {
+        const parsed = parseFloat(weightText.replace("%", ""));
         if (!isNaN(parsed)) {
           weightVal = parsed > 1 ? parsed / 100 : parsed;
         }
       }
-    } else if (typeof rawWeight === "number") {
-      weightVal = rawWeight > 1 ? rawWeight / 100 : rawWeight;
-    } else if (rawWeight && typeof rawWeight === "object" && "result" in rawWeight) {
-      // 针对有公式计算的情况，如果是 ExcelJS 包含的计算公式结果
-      const res = (rawWeight as any).result;
-      if (typeof res === "number") weightVal = res;
     }
 
     tasks.push({
-      type: typeVal,
-      level: String(row.getCell(3).value || "").trim(),
+      type: typeVal || "KPI",
+      level: levelVal || "重要关键任务",
       weight: weightVal,
-      category: String(row.getCell(5).value || "").trim(),
-      description: String(row.getCell(6).value || "").trim(),
-      time_target: String(row.getCell(7).value || "").trim(),
-      count_target: String(row.getCell(8).value || "").trim(),
-      quality_target: String(row.getCell(9).value || "").trim(),
-      time_standard: String(row.getCell(10).value || "").trim(),
-      count_standard: String(row.getCell(11).value || "").trim(),
-      quality_standard: String(row.getCell(12).value || "").trim(),
+      category: catVal,
+      description: descVal,
+      time_target: extractCellText(row.getCell(colTimeTarget)),
+      count_target: extractCellText(row.getCell(colCountTarget)) || "/",
+      quality_target: extractCellText(row.getCell(colQualityTarget)),
+      time_standard: extractCellText(row.getCell(colTimeStd)),
+      count_standard: extractCellText(row.getCell(colCountStd)) || "/",
+      quality_standard: extractCellText(row.getCell(colQualityStd)),
     });
 
     rowNum++;
   }
 
+  return tasks;
+}
+
+/**
+ * 从已填写的正式员工绩效 Excel 中智能读取全部头部信息与上月工作考核任务项。
+ * 支持多工作表智能择优（优先识别已填写数据的基层/管理层/通用考核表）、RichText/公式安全解析，
+ * 以及“标签语义匹配 + 合并单元格穿透 + 坐标兜底”头部自动回填。
+ *
+ * @param file 历史绩效 Excel 文件
+ * @returns Promise<PerformanceImportResult> 解析得到的完整头部信息与任务列表
+ */
+export async function readPerformanceFromExcel(file: File): Promise<PerformanceImportResult> {
+  const workbook = new ExcelJS.Workbook();
+  const arrayBuffer = await file.arrayBuffer();
+  await workbook.xlsx.load(arrayBuffer);
+
+  if (workbook.worksheets.length === 0) {
+    throw new Error("未能在导入的 Excel 中找到有效的工作表 (Worksheet)。");
+  }
+
+  // 按业务优先级对候选工作表排序：基层员工计划表 > 管理层计划表 > 通用考核表 > 其余工作表
+  const preferredOrder = (name: string): number => {
+    if (name.includes("绩效计划表") && name.includes("基层")) return 0;
+    if (name.includes("绩效计划表") && name.includes("管理")) return 1;
+    if (name.includes("绩效计划表")) return 2;
+    if (name.includes("绩效考核表")) return 3;
+    return 4;
+  };
+
+  const orderedSheets = [...workbook.worksheets].sort(
+    (a, b) => preferredOrder(a.name) - preferredOrder(b.name),
+  );
+
+  // 评估各候选工作表的数据丰度，挑选真正已填写头部/任务内容的工作表（防止误读空模板页）
+  let bestSheet = orderedSheets[0];
+  let bestHeaders = extractHeadersFromWorksheet(bestSheet);
+  let bestTasks = extractTasksFromWorksheet(bestSheet);
+  let bestScore = -1;
+
+  for (const sheet of orderedSheets) {
+    // 跳过明显的纯说明/字典类辅助工作表
+    if (/分级表|汇总表|加分标准|加分申请|情况说明/.test(sheet.name)) {
+      continue;
+    }
+
+    const headers = extractHeadersFromWorksheet(sheet);
+    const tasks = extractTasksFromWorksheet(sheet);
+
+    const headerFilledCount = [
+      headers.company,
+      headers.name,
+      headers.department,
+      headers.position,
+      headers.evaluator,
+      headers.evaluatorDepartment,
+      headers.evaluatorPosition,
+    ].filter(Boolean).length;
+
+    // 综合得分：优先选择同时有头部填写与有效任务的工作表，同分保留优先级更高的表
+    const priorityBonus = Math.max(0, 4 - preferredOrder(sheet.name));
+    const score = headerFilledCount * 10 + tasks.length * 15 + priorityBonus;
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestSheet = sheet;
+      bestHeaders = headers;
+      bestTasks = tasks;
+    }
+  }
+
+  // 记录本次成功识别并可自动回填的头部字段名称，用于界面清晰反馈给用户
+  const extractedHeaderFields: string[] = [];
+  if (bestHeaders.company) extractedHeaderFields.push("所属公司");
+  if (bestHeaders.name) extractedHeaderFields.push("被考核人");
+  if (bestHeaders.department) extractedHeaderFields.push("所属部门");
+  if (bestHeaders.position) extractedHeaderFields.push("岗位/职位");
+  if (bestHeaders.evaluator) extractedHeaderFields.push("考核人");
+  if (bestHeaders.evaluatorDepartment) extractedHeaderFields.push("考核人部门");
+  if (bestHeaders.evaluatorPosition) extractedHeaderFields.push("考核人职位");
+
   return {
-    name,
-    position,
-    company: company || undefined,
-    department: department || undefined,
-    evaluator: evaluator || undefined,
-    evaluatorDepartment: evaluatorDepartment || undefined,
-    evaluatorPosition: evaluatorPosition || undefined,
-    tasks,
+    name: bestHeaders.name,
+    position: bestHeaders.position,
+    company: bestHeaders.company || undefined,
+    department: bestHeaders.department || undefined,
+    evaluator: bestHeaders.evaluator || undefined,
+    evaluatorDepartment: bestHeaders.evaluatorDepartment || undefined,
+    evaluatorPosition: bestHeaders.evaluatorPosition || undefined,
+    tasks: bestTasks,
+    sourceSheetName: bestSheet.name,
+    extractedHeaderFields,
   };
 }
 
@@ -1047,6 +1474,13 @@ function extractCellText(cell: ExcelJS.Cell): string {
   if (cell.value === null || cell.value === undefined) {
     return "";
   }
+  // 0. 处理 Excel 原生日期对象，转换为规范中文日期格式避免出现冗长英文时间戳
+  if (cell.value instanceof Date && !isNaN(cell.value.getTime())) {
+    const y = cell.value.getFullYear();
+    const m = cell.value.getMonth() + 1;
+    const d = cell.value.getDate();
+    return `${y}年${m}月${d}日`;
+  }
   if (typeof cell.value === "object") {
     // 1. 处理富文本 (RichText) 数组
     if ("richText" in cell.value && Array.isArray((cell.value as any).richText)) {
@@ -1057,9 +1491,13 @@ function extractCellText(cell: ExcelJS.Cell): string {
     }
     // 2. 处理包含公式计算结果 (result) 的单元格
     if ("result" in cell.value && (cell.value as any).result !== undefined) {
-      return String((cell.value as any).result).trim();
+      const res = (cell.value as any).result;
+      if (res instanceof Date && !isNaN(res.getTime())) {
+        return `${res.getFullYear()}年${res.getMonth() + 1}月${res.getDate()}日`;
+      }
+      return String(res).trim();
     }
-    // 3. 处理包含纯文本属性 (text) 的单元格
+    // 3. 处理包含纯文本属性 (text) 的单元格（如超链接对象）
     if ("text" in cell.value && typeof (cell.value as any).text === "string") {
       return (cell.value as any).text.trim();
     }
