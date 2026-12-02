@@ -10,6 +10,13 @@
 
 import { cleanLeadingIndex, type PerformanceTask, type QualityStandardItem } from "../excelHelper";
 import { parseTargetMonthParts } from "./promptBuilder";
+import {
+  adaptStandardClausesForTask,
+  annotateStandards,
+  countStandardClauses,
+  rankStandardsForDescription,
+} from "./standardMatcher";
+import type { AnnotatedQualityStandard } from "./types";
 
 /** 合法的任务等级白名单 */
 const VALID_LEVELS = ["核心战略任务", "重要关键任务", "常规执行任务", "辅助零散任务"] as const;
@@ -382,13 +389,143 @@ export function normalizeSingleTask(rawTask: Partial<PerformanceTask>, targetMon
 }
 
 /**
+ * 在已编号消歧的质量标准库中，按模型返回的 matched_standard 文本（支持分类名、displayName 或 STD-XX 编号）精准检索对应标准。
+ */
+function findAnnotatedStandardByName(
+  matchedName: string | undefined,
+  annotatedStandards: AnnotatedQualityStandard[],
+  taskTargetCount: number,
+): AnnotatedQualityStandard | undefined {
+  const key = (matchedName || "").trim();
+  if (!key) return undefined;
+
+  // 1. 精确匹配唯一 ID 或消歧展示名
+  const exactByIdOrDisplay = annotatedStandards.find(
+    (s) => s.id.toLowerCase() === key.toLowerCase() || s.displayName === key,
+  );
+  if (exactByIdOrDisplay) return exactByIdOrDisplay;
+
+  // 2. 按分类名匹配（若存在重名分类如双版本“功能测试”，优先匹配条款数最接近的版本，否则选更详细的版本）
+  const sameCategory = annotatedStandards.filter(
+    (s) => s.categoryType.trim().toLowerCase() === key.toLowerCase(),
+  );
+  if (sameCategory.length === 1) return sameCategory[0];
+  if (sameCategory.length > 1) {
+    const exactCount = sameCategory.find((s) => s.targetClauseCount === taskTargetCount);
+    if (exactCount) return exactCount;
+    return [...sameCategory].sort((a, b) => b.targetClauseCount - a.targetClauseCount)[0];
+  }
+
+  // 3. 模糊包含匹配（兼容模型返回如 "STD-01:功能开发" 或 "【功能开发】" 等附带前后缀写法）
+  return annotatedStandards.find(
+    (s) => key.includes(s.id) || key.includes(s.categoryType) || s.categoryType.includes(key),
+  );
+}
+
+/**
+ * 后置质量标准库指标与扣分细则完整性守护引擎：
+ * 1. 若用户手动锁定了某行标准，或任务解释说明高置信命中质量标准库却被模型遗漏/误跳过，自动建立准确绑定；
+ * 2. 若模型在套用标准库时擅自删减了目标/标准条数，或丢失了标准库核心扣分细则（如“扣X分”/“不得分”/《客户/业务部门投诉衡量标准》），
+ *    自动以参数化适配后的标准库原文进行无损回填补全（自动替换历史日期与 XX 占位符），确保零漏项、零弱化。
+ *
+ * @param tasks 常规任务列表（不含扣分项）
+ * @param targetMonth 目标考核月份
+ * @param position 员工岗位名称
+ * @param standards 当前生效质量标准库
+ * @param pinnedStandards 可选用户按行手动锁定标准映射
+ */
+function enforceMatchedStandardsIntegrity(
+  tasks: PerformanceTask[],
+  targetMonth: string,
+  position: string,
+  standards: QualityStandardItem[],
+  pinnedStandards?: Record<number, string>,
+): void {
+  if (standards.length === 0) return;
+
+  const annotatedStandards = annotateStandards(standards);
+  const stdById = new Map(annotatedStandards.map((s) => [s.id, s]));
+
+  tasks.forEach((task, idx) => {
+    const lineNum = idx + 1;
+    const pinnedVal = pinnedStandards?.[lineNum];
+
+    // 若用户明确锁定该行跳过标准库，则尊重用户选择，不做标准库强制绑定
+    if (pinnedVal === "__none__") {
+      task.matched_standard = undefined;
+      if (task.quality_source === "standard_library") {
+        task.quality_source = "last_month_style";
+      }
+      return;
+    }
+
+    const actualTargetCount = countStandardClauses(task.quality_target);
+    let boundStd: AnnotatedQualityStandard | undefined = undefined;
+    let isForcePinned = false;
+
+    // 1. 优先采用用户手动锁定的标准库条目
+    if (pinnedVal && stdById.has(pinnedVal)) {
+      boundStd = stdById.get(pinnedVal);
+      isForcePinned = true;
+    }
+
+    // 2. 其次查找模型声明命中的标准库条目
+    if (!boundStd && task.matched_standard) {
+      boundStd = findAnnotatedStandardByName(task.matched_standard, annotatedStandards, actualTargetCount);
+    }
+
+    // 3. 若模型未声明命中任何标准，但该任务的解释说明在全字段分析中高置信（score >= 7.0）命中标准库，自动补全绑定
+    if (!boundStd) {
+      const topMatches = rankStandardsForDescription(
+        `${task.category || ""} ${task.description || ""}`,
+        position,
+        annotatedStandards,
+        7.0,
+        1,
+      );
+      if (topMatches.length > 0) {
+        boundStd = topMatches[0].standard;
+      }
+    }
+
+    if (!boundStd) return;
+
+    task.matched_standard = boundStd.categoryType;
+    task.quality_source = "standard_library";
+
+    const actualStdCount = countStandardClauses(task.quality_standard);
+    const stdRequiresComplaintRef = boundStd.qualityStandard.includes("客户/业务部门投诉衡量标准");
+    const stdRequiresDeduction = /扣\s*\d+\s*分|不得分/.test(boundStd.qualityStandard);
+
+    const targetTruncated = boundStd.targetClauseCount > 0 && actualTargetCount < boundStd.targetClauseCount;
+    const standardTruncated = boundStd.standardClauseCount > 0 && actualStdCount < boundStd.standardClauseCount;
+    const lostDeductionCore =
+      (stdRequiresDeduction && !/扣\s*\d+\s*分|不得分/.test(task.quality_standard || "")) ||
+      (stdRequiresComplaintRef && !(task.quality_standard || "").includes("投诉衡量标准"));
+
+    // 当发生条款删减、扣分核心丢失，或用户强制锁定且原本未按该标准生成时，自动参数化回填完整指标与扣分细则
+    if (targetTruncated || standardTruncated || lostDeductionCore || (isForcePinned && actualStdCount !== boundStd.standardClauseCount)) {
+      const adapted = adaptStandardClausesForTask(boundStd, task.description, targetMonth);
+      if (targetTruncated || (isForcePinned && actualTargetCount !== boundStd.targetClauseCount)) {
+        task.quality_target = adapted.qualityTarget;
+      }
+      if (standardTruncated || lostDeductionCore || (isForcePinned && actualStdCount !== boundStd.standardClauseCount)) {
+        task.quality_standard = adapted.qualityStandard;
+      }
+    }
+  });
+}
+
+/**
  * 全量正式员工任务列表确定性后置处理管线：
- * 字段清洗 -> 去重/补齐市场侧扣分项 -> 保障至少 4 项常规任务 -> 数学完备权重配平 -> 扣分项置底排序。
+ * 字段清洗 -> 解释说明与质量标准库指标/扣分完整性守护 -> 去重/补齐市场侧扣分项 -> 保障至少 4 项常规任务 -> 数学完备权重配平 -> 扣分项置底排序。
  *
  * @param rawTasks 模型输出的原始任务数组
  * @param targetMonth 考核月份（YYYY-MM）
  * @param standards 当前生效质量标准库
  * @param includeMarketTask 是否需要确保包含“市场侧临时新增开发任务”扣分项
+ * @param position 可选员工岗位名称（用于高置信标准库补全匹配）
+ * @param pinnedStandards 可选用户按行手动锁定标准映射
  * @returns 100% 合规的规范化任务数组
  */
 export function normalizeFormalTasks(
@@ -396,6 +533,8 @@ export function normalizeFormalTasks(
   targetMonth: string,
   standards: QualityStandardItem[],
   includeMarketTask: boolean,
+  position = "",
+  pinnedStandards?: Record<number, string>,
 ): PerformanceTask[] {
   const { year, month, lastDay } = parseTargetMonthParts(targetMonth);
 
@@ -417,6 +556,9 @@ export function normalizeFormalTasks(
       otherTasks.push(t);
     }
   }
+
+  // 2.1 对常规任务执行标准库指标与扣分细则完整性守护（防止模型漏配或擅自删减标准库扣分条款）
+  enforceMatchedStandardsIntegrity(otherTasks, targetMonth, position, standards, pinnedStandards);
 
   if (includeMarketTask && marketTasks.length === 0) {
     marketTasks.push(buildMarketDeductionTask(year, month, lastDay, standards));

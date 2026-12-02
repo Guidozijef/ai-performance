@@ -23,7 +23,15 @@ import {
   SINGLE_TASK_GEMINI_RESPONSE_SCHEMA,
 } from "./generation/promptBuilder";
 import { auditFormalTasks } from "./generation/qualityAuditor";
-import { isDevPositionByTitle, parseWorkInputLines } from "./generation/standardMatcher";
+import {
+  adaptStandardClausesForTask,
+  annotateStandards,
+  extractLastMonthStyleSamples,
+  isDevPositionByTitle,
+  matchWorkLinesToStandards,
+  parseWorkInputLines,
+  rankStandardsForDescription,
+} from "./generation/standardMatcher";
 import {
   getNormalTasksTotalWeight,
   normalizeFormalTasks,
@@ -44,6 +52,7 @@ import type {
 // 统一重导出核心类型与工具函数，方便业务组件与 Composable 按需引入
 export type {
   AIGeneratedResult,
+  AnnotatedQualityStandard,
   DispatchOptions,
   FormalGenerationPreferences,
   FormalPerformanceResult,
@@ -55,15 +64,22 @@ export type {
   QualityAuditReport,
   SingleTaskRefineRequest,
   SingleTaskRefineResult,
+  StandardMatchCandidate,
+  WorkLineStandardHint,
 } from "./generation/types";
 
 export {
+  adaptStandardClausesForTask,
+  annotateStandards,
   auditFormalTasks,
   dispatchLLMRequest,
+  extractLastMonthStyleSamples,
   fetchAvailableModels,
   getNormalTasksTotalWeight,
   isDevPositionByTitle,
+  matchWorkLinesToStandards,
   parseWorkInputLines,
+  rankStandardsForDescription,
   rebalanceTaskWeights,
   resolveChatCompletionsUrl,
   resolveModelsUrl,
@@ -225,6 +241,7 @@ export async function generateFormalPerformance(
     includeMarketTask,
     strictness,
     extraInstruction: preferences?.extraInstruction,
+    pinnedStandards: preferences?.pinnedStandards,
   });
 
   const dispatchOpts: DispatchOptions = {
@@ -271,7 +288,14 @@ export async function generateFormalPerformance(
     }
 
     const rawTasks = Array.isArray(parsedData?.tasks) ? parsedData.tasks : [];
-    const tasks = normalizeFormalTasks(rawTasks, targetMonth, standards, includeMarketTask);
+    const tasks = normalizeFormalTasks(
+      rawTasks,
+      targetMonth,
+      standards,
+      includeMarketTask,
+      position,
+      preferences?.pinnedStandards,
+    );
     const auditReport = auditFormalTasks(tasks, thisMonthWorkContent, targetMonth, standards);
 
     return {

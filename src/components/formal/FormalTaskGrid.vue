@@ -13,7 +13,9 @@ import { computed, onMounted, onUnmounted, shallowRef, watch } from "vue";
 import type { FormalEmployeeRow } from "../../store";
 import type { PerformanceTask, QualityStandardItem } from "../../utils/excelHelper";
 import {
+  annotateStandards,
   getNormalTasksTotalWeight,
+  rankStandardsForDescription,
   type GenerationProgress,
   type QualityAuditReport,
 } from "../../utils/geminiHelper";
@@ -177,15 +179,25 @@ const activeRefineTask = computed<PerformanceTask | null>(() => {
   return props.employee.tasks[idx];
 });
 
-/** 过滤后的标准库快捷选择列表 */
+/** 过滤并按当前行“解释说明”相关性降序排列的标准库快捷选择列表 */
 const filteredPickerStandards = computed(() => {
+  const annotated = annotateStandards(props.standards);
+  const idx = standardPickerTaskIndex.value;
+  const targetTask = idx >= 0 ? props.employee.tasks[idx] : undefined;
+  const queryText = targetTask ? `${targetTask.category || ""} ${targetTask.description || ""}` : "";
+
+  // 根据当前行解释说明对全库计算相关性，优先把最佳匹配的指标与扣分细则排到最顶部
+  const ranked = queryText.trim()
+    ? rankStandardsForDescription(queryText, props.employee.position, annotated, -Infinity, annotated.length)
+    : annotated.map((standard) => ({ standard, score: 0, confidence: "medium" as const, matchedReasons: [] as string[] }));
+
   const q = standardPickerSearch.value.trim().toLowerCase();
-  if (!q) return props.standards;
-  return props.standards.filter(
-    (s) =>
-      s.categoryType.toLowerCase().includes(q) ||
-      s.qualityTarget.toLowerCase().includes(q) ||
-      s.qualityStandard.toLowerCase().includes(q),
+  if (!q) return ranked;
+  return ranked.filter(
+    (entry) =>
+      entry.standard.categoryType.toLowerCase().includes(q) ||
+      entry.standard.qualityTarget.toLowerCase().includes(q) ||
+      entry.standard.qualityStandard.toLowerCase().includes(q),
   );
 });
 
@@ -751,23 +763,31 @@ function chooseStandard(standard: QualityStandardItem): void {
 
             <div class="picker-list">
               <div
-                v-for="(std, sIdx) in filteredPickerStandards"
-                :key="`${std.categoryType}-${sIdx}`"
+                v-for="(entry, sIdx) in filteredPickerStandards"
+                :key="`${entry.standard.id}-${sIdx}`"
                 class="picker-item"
-                @click="chooseStandard(std)"
+                :class="{ 'picker-item-best': entry.score >= 6.5 }"
+                @click="chooseStandard(entry.standard)"
               >
                 <div class="picker-item-header">
-                  <strong class="picker-item-title">{{ std.categoryType }}</strong>
+                  <div class="picker-title-left">
+                    <strong class="picker-item-title">{{ entry.standard.displayName }}</strong>
+                    <span v-if="entry.score >= 6.5" class="picker-rec-badge best">最佳匹配</span>
+                    <span v-else-if="entry.score >= 2.5" class="picker-rec-badge">推荐匹配</span>
+                    <span v-if="entry.matchedReasons.length > 0" class="picker-reason-text">
+                      {{ entry.matchedReasons.slice(0, 2).join(" · ") }}
+                    </span>
+                  </div>
                   <span class="picker-apply-tag">点击套用</span>
                 </div>
                 <div class="picker-item-cols">
                   <div class="picker-col">
-                    <span class="picker-col-label">质量目标</span>
-                    <div class="picker-col-text">{{ std.qualityTarget }}</div>
+                    <span class="picker-col-label">质量目标（{{ entry.standard.targetClauseCount }} 条）</span>
+                    <div class="picker-col-text">{{ entry.standard.qualityTarget }}</div>
                   </div>
                   <div class="picker-col">
-                    <span class="picker-col-label">质量标准（扣分细则）</span>
-                    <div class="picker-col-text picker-col-deduct">{{ std.qualityStandard }}</div>
+                    <span class="picker-col-label">质量标准 / 扣分细则（{{ entry.standard.standardClauseCount }} 条）</span>
+                    <div class="picker-col-text picker-col-deduct">{{ entry.standard.qualityStandard }}</div>
                   </div>
                 </div>
               </div>
@@ -1684,11 +1704,46 @@ function chooseStandard(standard: QualityStandardItem): void {
   background: rgba(16, 185, 129, 0.06);
 }
 
+.picker-item-best {
+  border-color: rgba(16, 185, 129, 0.35);
+  background: rgba(16, 185, 129, 0.04);
+}
+
 .picker-item-header {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 10px;
   margin-bottom: 8px;
+  flex-wrap: wrap;
+}
+
+.picker-title-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.picker-rec-badge {
+  font-size: 0.7rem;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 10px;
+  background: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(245, 158, 11, 0.4);
+  color: #fbbf24;
+}
+
+.picker-rec-badge.best {
+  background: rgba(16, 185, 129, 0.18);
+  border-color: rgba(16, 185, 129, 0.45);
+  color: #34d399;
+}
+
+.picker-reason-text {
+  font-size: 0.73rem;
+  color: #94a3b8;
 }
 
 .picker-item-title {

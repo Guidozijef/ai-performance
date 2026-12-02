@@ -189,7 +189,7 @@ export function auditFormalTasks(
       }
     }
 
-    // 3.3 质量目标与质量标准条款数目一致性检查
+    // 3.3 质量目标与质量标准条款数目一致性检查 + 已匹配标准库的条款完整性漂移检查
     const targetClauses = countStandardClauses(task.quality_target);
     const standardClauses = countStandardClauses(task.quality_standard);
     if (targetClauses > 0 && standardClauses > 0 && targetClauses !== standardClauses) {
@@ -199,6 +199,29 @@ export function auditFormalTasks(
         taskIndex: index,
         message: `第 ${seq} 项质量目标（${targetClauses} 条）与质量标准（${standardClauses} 条）分条数目不对称，建议对齐扣分细则。`,
       });
+    }
+
+    if (task.matched_standard && standards.length > 0) {
+      const matchedEntries = standards.filter(
+        (s) => s.categoryType.trim().toLowerCase() === task.matched_standard!.trim().toLowerCase(),
+      );
+      if (matchedEntries.length > 0) {
+        // 只要命中任一版本的条数即视为完整匹配（兼容双版本“功能测试”）
+        const matchesAnyVersion = matchedEntries.some(
+          (entry) =>
+            targetClauses >= countStandardClauses(entry.qualityTarget) &&
+            standardClauses >= countStandardClauses(entry.qualityStandard),
+        );
+        if (!matchesAnyVersion) {
+          const refEntry = matchedEntries[0];
+          pushIssue({
+            severity: "warning",
+            code: "STANDARD_CLAUSE_DRIFT",
+            taskIndex: index,
+            message: `第 ${seq} 项已关联标准库「${refEntry.categoryType}」（需 ${countStandardClauses(refEntry.qualityTarget)} 条目标/${countStandardClauses(refEntry.qualityStandard)} 条扣分），当前仅 ${targetClauses} 条/${standardClauses} 条，可点击行内 🎯 快捷补全。`,
+          });
+        }
+      }
     }
 
     // 3.4 扫描残留主观模糊词汇（仅当该词不在标准库原文中时报警，杜绝自建/仿写条款带入主观判断）

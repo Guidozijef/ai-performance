@@ -196,10 +196,11 @@ function onTaskLevelChange(index: number, newLevel: string): void {
         </div>
       </div>
 
-      <!-- 核心工作台 1：员工头部信息、上月导入自动回填与本月工作安排输入 -->
+      <!-- 核心工作台 1：员工头部信息、上月导入自动回填、解释说明标准库预匹配与本月工作安排输入 -->
       <FormalEmployeeInputPanel
         v-if="formalGen.activeEmployee.value"
         :employee="formalGen.activeEmployee.value"
+        :standards="standardsStore.standards.value"
         :preferences="formalGen.generationPreferences"
         :can-generate="canInvokeAI"
         :is-batch-generating="formalGen.isGeneratingBatch.value"

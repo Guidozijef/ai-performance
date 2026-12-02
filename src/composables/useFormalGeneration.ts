@@ -32,6 +32,7 @@ import {
   type QualityStandardItem,
 } from "../utils/excelHelper";
 import {
+  adaptStandardClausesForTask,
   auditFormalTasks,
   generateFormalPerformance,
   rebalanceTaskWeights,
@@ -41,7 +42,6 @@ import {
   type GenerationProgress,
 } from "../utils/geminiHelper";
 import { parseTargetMonthParts } from "../utils/generation/promptBuilder";
-import { normalizeMultilineClauses } from "../utils/generation/taskNormalizer";
 
 /** 每位员工保留的最大历史快照版本数 */
 const MAX_HISTORY_SNAPSHOTS = 5;
@@ -84,11 +84,12 @@ export function useFormalGeneration() {
     retryAttempt: 0,
   });
 
-  // 本次生成的用户偏好配置（量化严格度、市场侧扣分项策略、额外指令）
+  // 本次生成的用户偏好配置（量化严格度、市场侧扣分项策略、额外指令、按行锁定标准库映射）
   const generationPreferences = reactive<FormalGenerationPreferences>({
     strictness: "balanced",
     marketTaskMode: "auto",
     extraInstruction: "",
+    pinnedStandards: {},
   });
 
   // 内部中止控制器与计时器句柄
@@ -406,6 +407,7 @@ ${taskSummary || "未检测到历史任务行"}`;
           strictness: generationPreferences.strictness,
           marketTaskMode: generationPreferences.marketTaskMode,
           extraInstruction: generationPreferences.extraInstruction,
+          pinnedStandards: isGeneratingBatch.value ? undefined : generationPreferences.pinnedStandards,
         },
       );
 
@@ -587,7 +589,7 @@ ${taskSummary || "未检测到历史任务行"}`;
   }
 
   /**
-   * 为指定任务行一键套用质量标准库条目（并自动替换其中的历史日期如 8月27日 为当月合理日期）。
+   * 为指定任务行一键套用质量标准库条目（自动参数化替换历史日期如 8月27日 及 XX 占位符）。
    */
   async function applyStandardToTask(
     emp: FormalEmployeeRow,
@@ -598,17 +600,10 @@ ${taskSummary || "未检测到历史任务行"}`;
     if (!task) return;
 
     pushTaskSnapshot(emp);
-    const { month, lastDay } = parseTargetMonthParts(performanceMonth.value);
-    const bugCutoffDay = Math.max(25, lastDay - 3);
+    const adapted = adaptStandardClausesForTask(standard, task.description, performanceMonth.value);
 
-    // 自动替换标准库范例中的历史旧日期，避免跨月脏数据
-    const adaptText = (txt: string) =>
-      normalizeMultilineClauses(txt)
-        .replace(/8月27日/g, `${month}月${bugCutoffDay}日`)
-        .replace(/截止30日/g, `截止${month}月${lastDay}日`);
-
-    task.quality_target = adaptText(standard.qualityTarget);
-    task.quality_standard = adaptText(standard.qualityStandard);
+    task.quality_target = adapted.qualityTarget;
+    task.quality_standard = adapted.qualityStandard;
     task.matched_standard = standard.categoryType;
     task.quality_source = "standard_library";
 
@@ -683,6 +678,8 @@ ${taskSummary || "未检测到历史任务行"}`;
   function selectEmployee(id: string): void {
     activeEmpId.value = id;
     operationNotice.value = "";
+    // 切换员工时清空按行手动锁定映射，防止跨员工误串行
+    generationPreferences.pinnedStandards = {};
   }
 
   function handleAddEmployee(): void {

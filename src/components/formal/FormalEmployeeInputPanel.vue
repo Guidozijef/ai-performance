@@ -11,8 +11,12 @@
 
 import { computed, shallowRef } from "vue";
 import type { FormalEmployeeRow } from "../../store";
+import type { QualityStandardItem } from "../../utils/excelHelper";
 import {
+  annotateStandards,
+  extractLastMonthStyleSamples,
   isDevPositionByTitle,
+  matchWorkLinesToStandards,
   parseWorkInputLines,
   type FormalGenerationPreferences,
   type GenerationStrictness,
@@ -20,10 +24,12 @@ import {
 import {
   ChevronDown,
   ChevronUp,
+  Eye,
   RefreshCw,
   RotateCcw,
   SlidersHorizontal,
   Sparkles,
+  Target,
   Trash2,
   Upload,
   XCircle,
@@ -44,6 +50,8 @@ export type EditableEmployeeField =
 interface Props {
   /** 当前编辑的员工数据（只读 Props，变更一律通过 emit 通知父组件） */
   employee: FormalEmployeeRow;
+  /** 当前生效的企业质量标准库（用于实时分析每行解释说明预匹配的指标与扣分项） */
+  standards: QualityStandardItem[];
   /** 生成偏好配置 */
   preferences: FormalGenerationPreferences;
   /** 是否满足发起 AI 生成的凭据条件 */
@@ -70,12 +78,53 @@ interface Emits {
 const props = defineProps<Props>();
 const emit = defineEmits<Emits>();
 
-// 控制“上月绩效详情预览”与“生成偏好高级选项”折叠态（原始布尔值使用 shallowRef）
+// 控制“上月绩效详情预览”、“解释说明预匹配明细”与“生成偏好高级选项”折叠态（原始类型使用 shallowRef）
 const showLastMonthDetail = shallowRef(false);
+const showMatchPreview = shallowRef(true);
+const expandedPreviewLine = shallowRef<number>(-1);
 const showAdvancedOptions = shallowRef(true);
 
 /** 实时解析本月工作安排有效行数 */
 const recognizedWorkLines = computed(() => parseWorkInputLines(props.employee.thisMonthWorkContent));
+
+/** 带唯一 ID 与条款计数的生效质量标准库 */
+const annotatedStandards = computed(() => annotateStandards(props.standards));
+
+/** 从上月绩效提炼出的写法风格范本 */
+const lastMonthSamples = computed(() => extractLastMonthStyleSamples(props.employee.lastMonthPerformance));
+
+/** 每行解释说明与质量标准库的实时全字段匹配分析结果 */
+const workLineHints = computed(() =>
+  matchWorkLinesToStandards(
+    recognizedWorkLines.value,
+    props.employee.position,
+    annotatedStandards.value,
+    lastMonthSamples.value,
+    props.preferences.pinnedStandards,
+  ),
+);
+
+/** 实时统计成功命中质量标准库的行数 */
+const matchedStandardLineCount = computed(() =>
+  workLineHints.value.filter(
+    (h) => !h.forceSkipStandard && (Boolean(h.pinnedStandard) || h.rankedMatches.length > 0),
+  ).length,
+);
+
+function onPinStandardChange(lineIndex: number, event: Event): void {
+  const val = (event.target as HTMLSelectElement).value;
+  const nextPinned: Record<number, string> = { ...(props.preferences.pinnedStandards || {}) };
+  if (!val) {
+    delete nextPinned[lineIndex];
+  } else {
+    nextPinned[lineIndex] = val;
+  }
+  emit("updatePreference", { pinnedStandards: nextPinned });
+}
+
+function togglePreviewLine(lineIndex: number): void {
+  expandedPreviewLine.value = expandedPreviewLine.value === lineIndex ? -1 : lineIndex;
+}
 
 /** 根据岗位与用户偏好实时判断是否会附带“市场侧临时新增开发任务” */
 const autoDetectedDevRole = computed(() => isDevPositionByTitle(props.employee.position));
@@ -315,6 +364,126 @@ function onExtraInstructionInput(event: Event): void {
         :disabled="props.isBatchGenerating"
         @input="onFieldInput('thisMonthWorkContent', $event)"
       ></textarea>
+
+      <!-- 解释说明 → 质量标准库指标与扣分项实时预匹配预览面板 -->
+      <div
+        v-if="workLineHints.length > 0 && annotatedStandards.length > 0"
+        class="match-preview-box"
+      >
+        <button
+          type="button"
+          class="match-preview-toggle"
+          @click="showMatchPreview = !showMatchPreview"
+        >
+          <Target :size="14" class="match-preview-icon" />
+          <span>
+            解释说明智能匹配预览：已分析 {{ workLineHints.length }} 行，其中
+            <strong>{{ matchedStandardLineCount }}</strong> 行匹配到质量标准库指标与扣分项，{{
+              workLineHints.length - matchedStandardLineCount
+            }}
+            行将{{ lastMonthSamples.length > 0 ? "承袭上月绩效风格量化" : "按 JX1.7 四维规范量化" }}
+          </span>
+          <ChevronUp v-if="showMatchPreview" :size="14" class="toggle-arrow" />
+          <ChevronDown v-else :size="14" class="toggle-arrow" />
+        </button>
+
+        <div v-show="showMatchPreview" class="match-preview-list">
+          <div
+            v-for="hint in workLineHints"
+            :key="hint.lineIndex"
+            class="match-preview-row"
+          >
+            <div class="match-row-main">
+              <span class="match-line-num">#{{ hint.lineIndex }}</span>
+              <span class="match-line-text" :title="hint.cleanedLine">{{ hint.cleanedLine }}</span>
+
+              <!-- 匹配状态标签 -->
+              <span
+                v-if="hint.pinnedStandard"
+                class="match-badge badge-pinned"
+                :title="`已手动锁定标准库：${hint.pinnedStandard.displayName}`"
+              >
+                已锁定 · {{ hint.pinnedStandard.categoryType }} ({{ hint.pinnedStandard.targetClauseCount }}指标/{{ hint.pinnedStandard.standardClauseCount }}扣分)
+              </span>
+              <span
+                v-else-if="hint.forceSkipStandard"
+                class="match-badge badge-lastmonth"
+              >
+                跳过标准库 · {{ lastMonthSamples.length > 0 ? "承袭上月风格" : "四维量化" }}
+              </span>
+              <span
+                v-else-if="hint.rankedMatches.length > 0"
+                class="match-badge"
+                :class="hint.rankedMatches[0].confidence === 'high' ? 'badge-high' : 'badge-medium'"
+                :title="hint.rankedMatches[0].matchedReasons.join('；') || '语义匹配'"
+              >
+                {{ hint.rankedMatches[0].confidence === "high" ? "精准匹配" : "推荐匹配" }} ·
+                {{ hint.rankedMatches[0].standard.categoryType }}
+                ({{ hint.rankedMatches[0].standard.targetClauseCount }}指标/{{ hint.rankedMatches[0].standard.standardClauseCount }}扣分)
+              </span>
+              <span v-else class="match-badge badge-lastmonth">
+                无直接匹配 · {{ lastMonthSamples.length > 0 ? "将按上月风格量化" : "将按 JX1.7 四维量化" }}
+              </span>
+
+              <!-- 展开查看匹配到的具体指标与扣分细则 -->
+              <button
+                v-if="hint.pinnedStandard || hint.rankedMatches.length > 0"
+                type="button"
+                class="preview-eye-btn"
+                title="查看该行匹配到的质量目标指标与扣分细则"
+                @click="togglePreviewLine(hint.lineIndex)"
+              >
+                <Eye :size="13" />
+              </button>
+
+              <!-- 单行手动指定/切换质量标准库下拉框 -->
+              <select
+                class="match-pin-select"
+                :value="props.preferences.pinnedStandards?.[hint.lineIndex] || ''"
+                :disabled="props.isBatchGenerating"
+                title="可保持自动智能匹配，或手动为该行锁定指定质量标准库条目"
+                @change="onPinStandardChange(hint.lineIndex, $event)"
+              >
+                <option value="">自动智能匹配</option>
+                <option
+                  v-for="std in annotatedStandards"
+                  :key="std.id"
+                  :value="std.id"
+                >
+                  锁定：{{ std.displayName }}
+                </option>
+                <option value="__none__">不套用标准库（按上月风格）</option>
+              </select>
+            </div>
+
+            <!-- 展开后的指标与扣分细则只读预览 -->
+            <div
+              v-if="
+                expandedPreviewLine === hint.lineIndex &&
+                (hint.pinnedStandard || hint.rankedMatches.length > 0)
+              "
+              class="match-clause-preview"
+            >
+              <div class="clause-col">
+                <span class="clause-col-title">
+                  命中质量目标指标（{{ (hint.pinnedStandard || hint.rankedMatches[0].standard).targetClauseCount }} 条）
+                </span>
+                <div class="clause-col-body">
+                  {{ (hint.pinnedStandard || hint.rankedMatches[0].standard).qualityTarget }}
+                </div>
+              </div>
+              <div class="clause-col">
+                <span class="clause-col-title">
+                  对应扣分细则（{{ (hint.pinnedStandard || hint.rankedMatches[0].standard).standardClauseCount }} 条）
+                </span>
+                <div class="clause-col-body clause-deduct">
+                  {{ (hint.pinnedStandard || hint.rankedMatches[0].standard).qualityStandard }}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
     </div>
 
     <!-- 内容生成偏好调控栏 -->
@@ -623,6 +792,181 @@ function onExtraInstructionInput(event: Event): void {
 .large-textarea {
   font-size: 0.92rem;
   padding: 13px 14px;
+}
+
+/* 解释说明 -> 质量标准库实时预匹配预览面板 */
+.match-preview-box {
+  margin-top: 6px;
+  border: 1px solid rgba(16, 185, 129, 0.24);
+  border-radius: 8px;
+  background: rgba(16, 185, 129, 0.03);
+  overflow: hidden;
+}
+
+.match-preview-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  background: transparent;
+  border: none;
+  color: #cbd5e1;
+  font-size: 0.79rem;
+  cursor: pointer;
+  text-align: left;
+}
+
+.match-preview-toggle:hover {
+  background: rgba(255, 255, 255, 0.03);
+  color: #f8fafc;
+}
+
+.match-preview-icon {
+  color: #34d399;
+  flex-shrink: 0;
+}
+
+.match-preview-list {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.match-preview-row {
+  display: flex;
+  flex-direction: column;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.match-preview-row:last-child {
+  border-bottom: none;
+}
+
+.match-row-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px;
+  flex-wrap: wrap;
+}
+
+.match-line-num {
+  font-size: 0.73rem;
+  font-weight: 700;
+  color: #94a3b8;
+  min-width: 24px;
+}
+
+.match-line-text {
+  flex: 1;
+  min-width: 180px;
+  font-size: 0.8rem;
+  color: #e2e8f0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.match-badge {
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 12px;
+  white-space: nowrap;
+}
+
+.badge-high {
+  background: rgba(16, 185, 129, 0.14);
+  border: 1px solid rgba(16, 185, 129, 0.35);
+  color: #34d399;
+}
+
+.badge-pinned {
+  background: rgba(99, 102, 241, 0.18);
+  border: 1px solid rgba(129, 140, 248, 0.45);
+  color: #a5b4fc;
+}
+
+.badge-medium {
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  color: #fbbf24;
+}
+
+.badge-lastmonth {
+  background: rgba(168, 85, 247, 0.14);
+  border: 1px solid rgba(168, 85, 247, 0.35);
+  color: #d8b4fe;
+}
+
+.preview-eye-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.04);
+  color: #cbd5e1;
+  cursor: pointer;
+}
+
+.preview-eye-btn:hover {
+  border-color: #34d399;
+  color: #34d399;
+}
+
+.match-pin-select {
+  background: rgba(15, 23, 42, 0.7);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: #cbd5e1;
+  font-size: 0.74rem;
+  padding: 4px 8px;
+  border-radius: 5px;
+  max-width: 220px;
+  outline: none;
+}
+
+.match-pin-select option {
+  background: #1e293b;
+  color: #f8fafc;
+}
+
+.match-clause-preview {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+  padding: 8px 14px 10px 38px;
+  background: rgba(15, 23, 42, 0.55);
+  border-top: 1px dashed rgba(255, 255, 255, 0.08);
+}
+
+.clause-col-title {
+  display: block;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: #94a3b8;
+  margin-bottom: 4px;
+}
+
+.clause-col-body {
+  font-size: 0.76rem;
+  color: #cbd5e1;
+  white-space: pre-wrap;
+  line-height: 1.45;
+}
+
+.clause-deduct {
+  color: #fcd34d;
+}
+
+@media (max-width: 768px) {
+  .match-clause-preview {
+    grid-template-columns: 1fr;
+    padding-left: 12px;
+  }
 }
 
 /* 生成偏好控制栏 */

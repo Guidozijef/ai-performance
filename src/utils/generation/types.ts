@@ -98,6 +98,11 @@ export interface FormalGenerationPreferences {
   marketTaskMode: "auto" | "include" | "exclude";
   /** 本次推导的额外定制要求（例如：“重点突出无人机V2.2验收，所有时间节点设为25日前”） */
   extraInstruction: string;
+  /**
+   * 按行手动锁定/指定的质量标准库映射（可选）：
+   * 键为 1-based 工作行号，值为标准 ID（如 "STD-01"）或 "__none__"（强制不匹配标准库，走上月风格）。
+   */
+  pinnedStandards?: Record<number, string>;
 }
 
 /**
@@ -115,6 +120,20 @@ export interface AnnotatedQualityStandard extends QualityStandardItem {
 }
 
 /**
+ * 单条质量标准库匹配评分明细（含置信度与命中理由，用于解释说明精准匹配与前端透视）
+ */
+export interface StandardMatchCandidate {
+  /** 命中的标准库条目 */
+  standard: AnnotatedQualityStandard;
+  /** 综合相关性得分 */
+  score: number;
+  /** 匹配置信度：high 为强命中，medium 为推荐候选 */
+  confidence: "high" | "medium";
+  /** 可读命中原因（如分类词、指标正文特征词、业务动作意图） */
+  matchedReasons: string[];
+}
+
+/**
  * 从上月绩效回顾中提炼出的单条“质量目标 + 质量标准”写法风格范本
  */
 export interface LastMonthQualityStyleSample {
@@ -129,7 +148,7 @@ export interface LastMonthQualityStyleSample {
 }
 
 /**
- * 单行用户输入工作内容预匹配到的候选标准库项（含未命中时的上月风格参考线索）
+ * 单行用户输入工作内容预匹配到的候选标准库项（含详细打分、用户锁定项及未命中时的上月风格参考线索）
  */
 export interface WorkLineStandardHint {
   /** 1-based 行号 */
@@ -138,6 +157,12 @@ export interface WorkLineStandardHint {
   cleanedLine: string;
   /** 命中的最相关候选标准列表（按相关性降序，最多 2 条） */
   candidates: AnnotatedQualityStandard[];
+  /** 带置信度与命中理由的排序匹配明细（最多 3 条） */
+  rankedMatches: StandardMatchCandidate[];
+  /** 用户在界面为该行显式锁定的质量标准库条目（优先级最高） */
+  pinnedStandard?: AnnotatedQualityStandard;
+  /** 用户是否显式指定该行跳过标准库（直接走上月风格/四维量化） */
+  forceSkipStandard?: boolean;
   /** 当标准库未高置信命中时，从上月绩效中匹配到的最相似参考任务（可选） */
   lastMonthReference?: LastMonthQualityStyleSample;
 }
@@ -159,6 +184,7 @@ export interface QualityAuditIssue {
     | "SUBJECTIVE_WORD"
     | "LACK_QUANTIFICATION"
     | "CLAUSE_COUNT_MISMATCH"
+    | "STANDARD_CLAUSE_DRIFT"
     | "STALE_PLACEHOLDER";
   /** 面向用户的中文描述 */
   message: string;

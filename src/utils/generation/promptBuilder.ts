@@ -231,12 +231,14 @@ export interface BuildFormalPromptParams {
   includeMarketTask: boolean;
   strictness: GenerationStrictness;
   extraInstruction?: string;
+  /** 可选的用户按行手动锁定质量标准库映射（1-based lineIndex -> standard.id 或 "__none__"） */
+  pinnedStandards?: Record<number, string>;
 }
 
 /**
  * 构建正式员工月度绩效计划表全量生成 Prompt。
  * 严格贯彻三级质量生成决策树：
- * 1. 第一优先级：尽最大可能从《绩效质量标准库》进行语义匹配；
+ * 1. 第一优先级：深度分析每行解释说明，尽最大可能从《绩效质量标准库》匹配完整指标与扣分细则；
  * 2. 第二优先级：确实无法命中标准库时，严格承袭《上月绩效》的质量目标与质量标准写法风格，紧密结合当前任务的解释说明定制编写；
  * 3. 第三优先级：既无标准库匹配又无上月绩效时，依据 JX1.7 官方四维质量体系编写；
  * 全程严禁任何主观判断，强制客观可量化。
@@ -255,6 +257,7 @@ export function buildFormalPrompt(params: BuildFormalPromptParams): string {
     includeMarketTask,
     strictness,
     extraInstruction,
+    pinnedStandards,
   } = params;
 
   const { year, month, lastDay } = parseTargetMonthParts(targetMonth);
@@ -262,18 +265,37 @@ export function buildFormalPrompt(params: BuildFormalPromptParams): string {
   const annotatedStandards = annotateStandards(standards);
   const lastMonthSamples = extractLastMonthStyleSamples(lastMonthPerformance);
   const userWorkLines = parseWorkInputLines(thisMonthWorkContent);
-  const lineHints = matchWorkLinesToStandards(userWorkLines, position, annotatedStandards, lastMonthSamples);
+  const lineHints = matchWorkLinesToStandards(
+    userWorkLines,
+    position,
+    annotatedStandards,
+    lastMonthSamples,
+    pinnedStandards,
+  );
 
-  // 1. 组装带预匹配提示的本月工作内容区
+  // 1. 组装带全字段预匹配分析结果与用户锁定项的本月工作内容区
   let workSectionXml = "无明确本月工作安排（请依据岗位职责与上月绩效延续性，合理规划 4 项常规考核任务）";
   if (lineHints.length > 0) {
     workSectionXml = lineHints
       .map((hint) => {
         let hintSuffix = "";
-        if (hint.candidates.length > 0) {
-          hintSuffix = `  --> [第一优先级·候选质量标准库：${hint.candidates.map((c) => `${c.id}:${c.displayName}`).join(" / ")}]`;
+        if (hint.pinnedStandard) {
+          const ps = hint.pinnedStandard;
+          hintSuffix = `  --> [用户已锁定质量标准库 ${ps.id}:${ps.displayName}（必须 100% 完整采用其全部 ${ps.targetClauseCount} 条质量目标与 ${ps.standardClauseCount} 条扣分细则，严禁删减或更改扣分分值）]`;
+        } else if (hint.forceSkipStandard) {
+          hintSuffix = `  --> [用户指定本行不套用标准库 -> 直接进入第二优先级：仿照上月质量写法风格并紧扣本行解释说明量化编写]`;
+        } else if (hint.rankedMatches.length > 0 && hint.rankedMatches[0].confidence === "high") {
+          const top = hint.rankedMatches[0];
+          const reasonText = top.matchedReasons.length > 0 ? `；匹配依据：${top.matchedReasons.join("，")}` : "";
+          hintSuffix = `  --> [第一优先级·高置信命中质量标准库 ${top.standard.id}:${top.standard.displayName}（${top.standard.targetClauseCount}条指标/${top.standard.standardClauseCount}条扣分${reasonText}），请完整保留其指标与扣分细则并自然代入当前模块名]`;
+        } else if (hint.rankedMatches.length > 0) {
+          const candDesc = hint.rankedMatches
+            .slice(0, 2)
+            .map((m) => `${m.standard.id}:${m.standard.displayName}`)
+            .join(" / ");
+          hintSuffix = `  --> [第一优先级·候选质量标准库：${candDesc}，请优先对齐采用其指标与扣分细则]`;
         } else if (hint.lastMonthReference) {
-          hintSuffix = `  --> [标准库暂无直接关键词命中：请先再从全库做一次语义归类；若确实无匹配，进入第二优先级，参照上月「${escapeXmlBoundary(hint.lastMonthReference.category)}」质量写法风格并紧扣本行说明量化编写]`;
+          hintSuffix = `  --> [标准库暂无直接高置信命中：请先再从全库做一次语义归类；若确实无匹配，进入第二优先级，参照上月「${escapeXmlBoundary(hint.lastMonthReference.category)}」质量写法风格并紧扣本行说明量化编写]`;
         }
         return `[第 ${hint.lineIndex} 行独立指标]: ${escapeXmlBoundary(hint.cleanedLine)}${hintSuffix}`;
       })
